@@ -31,7 +31,7 @@
     {
       "name": "superpowers-lite",
       "source": "./plugins/superpowers-lite",
-      "description": "Curated skills vendored from obra/superpowers v7.0.2 to compose with mattpocock-skills (verification-before-completion)"
+      "description": "Curated skills vendored from obra/superpowers v7.0.2 to compose with mattpocock-skills (verification-before-completion, receiving-code-review, dispatching-parallel-agents, finishing-a-development-branch)"
     }
   ]
 }

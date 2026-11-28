@@ -1,6 +1,6 @@
 {
   "name": "superpowers-lite",
-  "description": "Curated skills kept from obra/superpowers v7.0.2 (verification-before-completion); the rest of superpowers is replaced by mattpocock-skills",
+  "description": "Curated skills kept from obra/superpowers v7.0.2 (verification-before-completion, receiving-code-review, dispatching-parallel-agents, finishing-a-development-branch); the rest of superpowers is replaced by mattpocock-skills",
   "author": {
     "name": "Jesse Vincent",
     "url": "https://github.com/obra/superpowers"

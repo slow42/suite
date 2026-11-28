@@ -35,7 +35,7 @@ codex plugin add <name>@suite
 | herdr | vendored from herdrdev/herdr v0.9.5 | Drive Herdr panes/tabs/workspaces and agents inside it (only when `HERDR_ENV=1`) | ✓ | ✓ | ✓ |
 | mintlify | mintlify/mintlify-claude-plugin (pinned) | Write and publish Mintlify docs sites; adds Mintlify Search and Admin MCP servers | ✓ | ✓ | — |
 | impeccable | pbakaus/impeccable (pinned) | Frontend design skill (`/impeccable polish`, `audit`, `critique`, …); hooks run a checksum-verified engine binary (fetched from GitHub releases on first use) on UI edits and turn end | ✓ | ✓, hooks trust once¹ | — |
-| superpowers-lite | vendored from obra/superpowers v7.0.2 | Skills kept from superpowers to compose with mattpocock-skills: `verification-before-completion` | ✓ | ✓ | ✓ |
+| superpowers-lite | vendored from obra/superpowers v7.0.2 | Skills kept from superpowers to compose with mattpocock-skills: `verification-before-completion`, `receiving-code-review`, `dispatching-parallel-agents`, `finishing-a-development-branch` | ✓ | ✓ | ✓ |
 
 1. Codex runs plugin hooks only after you approve each one in interactive `codex` (requires `[features] hooks = true`).
 2. Command-only plugin; Codex converts commands to skills only when a plugin also has a `skills/` folder.
