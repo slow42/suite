@@ -1,0 +1,9 @@
+{
+  "name": "ponytail",
+  "description": "Lazy senior dev mode: smallest complete change, YAGNI, stdlib first (skill only, vendored from DietrichGebert/ponytail ebd8654)",
+  "author": {
+    "name": "Dietrich Gebert",
+    "url": "https://github.com/DietrichGebert/ponytail"
+  },
+  "license": "MIT"
+}
