@@ -1,0 +1,2 @@
+# One `uv tool install` spec per line; pin versions, bump after reviewing upstream.
+headroom-ai[all]==0.45.0

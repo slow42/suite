@@ -41,6 +41,17 @@ codex plugin add <name>@suite
 
 Cursor lists only local plugins built purely from skills and MCP servers, which is what [Agent Plugins](https://agent-plugins.org) can carry.
 
+## Tools (non-plugin)
+
+CLI tools that aren't plugins live in `tools/`: `bash tools/install.sh` installs every pinned spec in `tools/uv-tools.txt` via `uv tool install` (needs [uv](https://docs.astral.sh/uv/)). Currently [Headroom](https://github.com/headroomlabs-ai/headroom), a local proxy that compresses tool output before it reaches the LLM. Launch an agent through it per session (proxy exits with the agent; plain `claude` is unaffected):
+
+```
+alias cdsp="headroom wrap claude --code-memory serena --code-memory-scope user -- --dangerously-skip-permissions"
+headroom wrap codex --code-memory serena   # Codex
+```
+
+`--code-memory serena` registers [Serena](https://github.com/oraios/serena) (symbol-level code navigation) via `uvx` on first launch, so it needs no entry in `uv-tools.txt`; `headroom unwrap <tool>` undoes it. The `headroom_retrieve` MCP tool is registered by default so compressed output can be expanded.
+
 ## How it works
 
 | File | Role | Edited by |
