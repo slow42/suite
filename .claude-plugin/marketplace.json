@@ -80,6 +80,11 @@
         "sha": "2fc5e1459efbbf06d92c7306517c286bf12490cf"
       },
       "description": "Frontend design skill (/impeccable polish, audit, critique, ...) plus a design-detector hook on UI file edits"
+    },
+    {
+      "name": "ponytail",
+      "source": "./plugins/ponytail",
+      "description": "Lazy senior dev mode: smallest complete change, YAGNI, stdlib first (skill only, vendored from DietrichGebert/ponytail ebd8654)"
     }
   ]
 }

@@ -22,6 +22,11 @@
       "name": "herdr",
       "source": "./plugins/herdr",
       "description": "Control Herdr terminal-multiplexer panes, tabs, workspaces, and agents (vendored from herdrdev/herdr v0.9.5)"
+    },
+    {
+      "name": "ponytail",
+      "source": "./plugins/ponytail",
+      "description": "Lazy senior dev mode: smallest complete change, YAGNI, stdlib first (skill only, vendored from DietrichGebert/ponytail ebd8654)"
     }
   ]
 }
