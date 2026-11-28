@@ -1,0 +1,37 @@
+---
+name: implement
+description: Build an approved spec PR by PR, task by task, with tests, review, verification, and a clean finish. Use after spec on the feature track, when the user says "implement this" or "start building", and for the verify-and-finish phase of every code-changing track.
+---
+
+# Implement
+
+Input: slug. Work from inside the task's worktree.
+
+## 1. Load
+
+Read `docs/specs/<slug>/spec.md`. Register each task in the agent's task tracker if it has one; do not write a tasks file. Stop if Scope or Design is not `approved`.
+
+## 2. Execute, one PR at a time
+
+Follow the spec's PR structure in order: one branch per PR, stacked on the previous PR's branch when the spec says so (the worktree's branch is the first). Finish and verify a PR before starting the next.
+
+Pick an execution mode and tell the user which:
+
+- **Subagent per task** (default when subagents exist): a fresh subagent per task, then a review of spec compliance followed by code quality before the next task. `superpowers:subagent-driven-development` if available.
+- **Parallel**: independent tasks concurrently, dependent ones after.
+- **Inline**: tasks in this session with a checkpoint after each.
+
+Every task is test-first: failing test, minimal code, passing test, refactor, commit (`superpowers:test-driven-development` if available).
+
+If the code forces a deviation from the spec, update the spec and add a Decisions row saying why. If the deviation touches approved Scope or Design, tell the user before continuing.
+
+## 3. Coverage
+
+Before finishing, map every requirement to the test or check that proves it. Any requirement without evidence is unfinished work.
+
+## 4. Verify and finish (every code-changing track)
+
+1. Run the full relevant test suite and linters; read the output. Do not claim success without it (`superpowers:verification-before-completion` if available).
+2. Review your own diff against the base branch for scope creep and leftover debug code. Check the house rules in `rsi:route`: imports at top, no planning references in source comments.
+3. Present the options: open the PRs, keep the branches, or discard (`superpowers:finishing-a-development-branch` if available). Default offer is one PR per spec PR with a dense description. Open or push only after the user says yes, and never merge unless asked.
+4. If the work is done and the worktree is no longer needed, offer to remove it.

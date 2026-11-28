@@ -1,0 +1,7 @@
+{
+  "name": "rsi",
+  "description": "Always-on task workflow (research, spec, implement): route every task, isolate in a worktree, run the right track from quick fix to a spec-driven feature build",
+  "author": {
+    "name": "slow42"
+  }
+}
