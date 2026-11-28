@@ -17,11 +17,11 @@ Follow the spec's PR structure in order: one branch per PR, stacked on the previ
 
 Pick an execution mode and tell the user which:
 
-- **Subagent per task** (default when subagents exist): a fresh subagent per task, then a review of spec compliance followed by code quality before the next task. `superpowers:subagent-driven-development` if available.
+- **Subagent per task** (default when subagents exist): a fresh subagent per task, then a review of spec compliance followed by code quality before the next task.
 - **Parallel**: independent tasks concurrently, dependent ones after.
 - **Inline**: tasks in this session with a checkpoint after each.
 
-Every task is test-first: failing test, minimal code, passing test, refactor, commit (`superpowers:test-driven-development` if available).
+Every task is test-first: invoke `mattpocock-skills:tdd` (failing test, minimal code, passing test, refactor), then commit.
 
 If the code forces a deviation from the spec, update the spec and add a Decisions row saying why. If the deviation touches approved Scope or Design, tell the user before continuing.
 
@@ -29,9 +29,11 @@ If the code forces a deviation from the spec, update the spec and add a Decision
 
 Before finishing, map every requirement to the test or check that proves it. Any requirement without evidence is unfinished work.
 
-## 4. Verify and finish (every code-changing track)
+## 4. Review, verify and finish (every code-changing track)
 
-1. Run the full relevant test suite and linters; read the output. Do not claim success without it (`superpowers:verification-before-completion` if available).
-2. Review your own diff against the base branch for scope creep and leftover debug code. Check the house rules in `rsi:route`: imports at top, no planning references in source comments.
-3. Present the options: open the PRs, keep the branches, or discard (`superpowers:finishing-a-development-branch` if available). Default offer is one PR per spec PR with a dense description. Open or push only after the user says yes, and never merge unless asked.
+Run these in order for each PR, none skippable:
+
+1. **Review:** invoke the built-in `code-review` skill on the PR's diff against its base. Fix every real finding and re-run the affected tests. Also check the house rules in `rsi:route`: imports at top, no planning references in source comments.
+2. **Verify:** invoke `superpowers-lite:verification-before-completion`. Run the full relevant test suite and linters and read the output; no success claim without it.
+3. **Finish:** invoke `superpowers-lite:finishing-a-development-branch`. Default offer is one PR per spec PR with a dense description. Open or push only after the user says yes, and never merge unless asked.
 4. If the work is done and the worktree is no longer needed, offer to remove it.

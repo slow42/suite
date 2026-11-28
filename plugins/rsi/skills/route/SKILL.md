@@ -53,7 +53,7 @@ Runs right after the prompt and before any phase of the track, so research and s
 | ask | Look at the code or sources, answer with evidence. `rsi:research` if the question spans subsystems. |
 | ops | Do the work. Confirm before anything outward-facing (posting, sending, deleting). |
 | quick | Edit, run the relevant check, `rsi:implement` step 4 (verify and finish). |
-| fix | Reproduce, find the root cause (use `superpowers:systematic-debugging` if available), write a failing test, fix it once at the shared cause, then verify and finish. |
+| fix | Reproduce, find the root cause (use `mattpocock-skills:diagnosing-bugs`), write a failing test with `mattpocock-skills:tdd`, fix it once at the shared cause, then verify and finish. |
 | feature | `rsi:research`, then `rsi:spec` (scope, design ending with the PR structure, tasks; grilled at each level), then `rsi:implement`. The user approves Scope and Design; Tasks need no approval. Scale each phase to the size of the work: a small feature gets a few lines per section, not a document. |
 
 ## 5. Escalate honestly
@@ -63,7 +63,7 @@ If a track exposes something bigger than classified (more files than expected, a
 ## House rules (every track)
 
 - Smallest complete change: reuse what exists, add no unrequested abstraction. If the `ponytail` skill is available, follow it.
-- Verify before claiming done: run the checks and show the evidence (`superpowers:verification-before-completion` if available).
+- Verify before claiming done: run the checks and show the evidence (`superpowers-lite:verification-before-completion`).
 - Imports go at the top of the file, never inside functions.
 - Code comments say what and why only. Never cite requirements, plan steps, task numbers, or ticket ids in source.
 - Prose (docs, PR bodies, commit bodies) is dense: no restating, no throat-clearing.
