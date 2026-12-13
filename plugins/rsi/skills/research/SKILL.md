@@ -22,8 +22,14 @@ The two ways research goes wrong are a population that is too narrow and claims 
    - Descriptive only: "how does X work", "where is Y decided", "how is Z tested". Never "how should we", never a question that reveals what is being built. A question that leaks the task makes the researcher confirm the plan instead of mapping the code.
    - Cover every part of the user's request. A "how could we" part becomes descriptive questions about the options that exist (how existing tools, libraries or teams do it, what mechanisms the systems offer), not a dropped part.
    - Never narrow or drop scope on your own. Leaving out a part of the request, or members of the population, is the user's call: list them under Population with the reason and ask before fan-out, recommending inclusion of anything a reader of the result would expect to find.
+   - Account for every member the breadth pass found: each is either in scope or listed as left out, by its own name. Never fold one into another ("Copilot CLI/agent" silently swallowing Copilot in VS Code).
+   - A reason for leaving a member out is a scope reason (different category, no local install, out of the user's stated bounds). "Unverified" or "no channel found" is not one: it means the breadth pass did not look, so the member stays in and fan-out checks it.
+   - Adjacent categories (libraries around a product, infrastructure around a tool) are a question for the user, not a recommendation to include.
+   - When the population is too large to cover in depth within the fan-out budget (more than about 8 members per subagent), propose tiers: a few members studied in depth, chosen by what a reader most needs, and the rest surveyed for one or two facts each. The user picks the tiers with the Population.
    - Pair every question about what a catalog, registry or mechanism records with one about what falls outside it: issues disclosed but never recorded, code paths that bypass the mechanism, members absent from the index. Facts that exist only outside the catalog are the ones a catalog-only search cannot find.
-   - Point each question at where to look ("in `packages/api`, how does ...").
+   - Point each question at where to look ("in `packages/api`, how does ..."; for external subjects, which sources or APIs).
+   - "How is it tested" questions are for code. For external subjects, ask how a fact can be checked (a live query, a primary source) only where that is itself unknown.
+   - No two questions cover the same ground; merge overlaps.
    - Copy every link, path, package and repo the user gave verbatim into Key context pointers.
    - If the work could touch UI, add questions on the design system, tokens and theming.
 
