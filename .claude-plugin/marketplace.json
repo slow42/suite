@@ -100,6 +100,11 @@
         "sha": "aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb"
       },
       "description": "Lauren Tan's agent-workflow and engineering-principle skills plus two subagents; every skill but setup-pstack is slash-command only (disable-model-invocation). Cursor-first, adapted to Claude Code via its docs/harness/claude-code.md"
+    },
+    {
+      "name": "rsi",
+      "source": "./plugins/rsi",
+      "description": "Always-on task workflow (research, spec, implement): route every task, isolate in a worktree, run the right track from quick fix to a spec-driven feature build"
     }
   ]
 }

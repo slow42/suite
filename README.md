@@ -37,9 +37,12 @@ codex plugin add <name>@suite
 | impeccable | pbakaus/impeccable (pinned) | Frontend design skill (`/impeccable polish`, `audit`, `critique`, …); hooks run a checksum-verified engine binary (fetched from GitHub releases on first use) on UI edits and turn end | ✓ | ✓, hooks trust once¹ | — |
 | superpowers-lite | vendored from obra/superpowers v7.0.2 | Skills kept from superpowers to compose with mattpocock-skills: `verification-before-completion`, `receiving-code-review`, `dispatching-parallel-agents`, `finishing-a-development-branch` | ✓ | ✓ | ✓ |
 | pstack | cursor/plugins harness/pstack (pinned) | Lauren Tan's workflow and principle skills (`/poteto-mode`, `/unslop`, `/tdd`, …), all slash-only except `setup-pstack`; Cursor-first, mapped to Claude Code by its `docs/harness/claude-code.md`; adds `poteto-agent` and `comment-sicko` subagents (Claude-only) | ✓ | ✓, skills only | — |
+| rsi | local | Always-on task workflow (research, spec, implement): a session-start hook routes the first task (ask, ops, quick, fix, feature), enters a worktree for code changes, and runs the matching track; the feature track writes one spec (scope, design ending in the PR structure, tasks) with approval gates on scope and design. Research roles and an independent change verifier ship as subagents (`agents/`; other agents read the same files as briefs). Composes `mattpocock-skills` (grilling, tdd, diagnosing-bugs) and `superpowers-lite` (verification, finishing). Say `skip rsi` to opt out of a session | ✓ | skills only³ | skills only³ |
 
 1. Codex runs plugin hooks only after you approve each one in interactive `codex` (requires `[features] hooks = true`).
 2. Command-only plugin; Codex converts commands to skills only when a plugin also has a `skills/` folder.
+
+3. The session-start hook is Claude Code only; elsewhere invoke the `route` skill yourself at the start of a task.
 
 Cursor lists only local plugins built purely from skills and MCP servers, which is what [Agent Plugins](https://agent-plugins.org) can carry.
 
