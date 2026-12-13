@@ -9,7 +9,7 @@ Research documents what exists, where it lives, how it works, and how it is test
 
 Input: a slug and the task. Output, all under `.rsi/<slug>/` and never committed (see the working-files rule in `rsi:route`): `.questions.md`, `notes/`, and `research.md`. On the ask track, answer inline from `research.md` instead of handing it off.
 
-Role briefs live in `references/` next to this file. Every subagent you start gets this skill folder's absolute path and, as its first line, `Read <path>/references/<role>.md before anything else.`
+The roles (`locator`, `analyzer`, `pattern-finder`, `web-researcher`, `research-verifier`) are subagents in the plugin's `agents/` folder, two levels above this skill folder. In Claude Code start them as `rsi:<role>`. Elsewhere start a general subagent whose first line is `Read <plugin>/agents/<role>.md before anything else.` Templates stay in `references/` next to this file.
 
 The two ways research goes wrong are a population that is too narrow and claims nobody tried to break. Steps 1 and 5 exist to prevent them.
 
@@ -42,7 +42,7 @@ Never more than 6 subagents in one round. Run subagents in parallel only across 
 
 ## 3. Brief and run
 
-Each brief contains exactly: the role-file line, the questions it owns (verbatim from `.questions.md`, plus the key context pointers and the population list), the paths or areas in bounds, the absolute notes path to write (`.rsi/<slug>/notes/NN-<role>-<area>.md`), and, for any subagent that runs scripts or API queries, its own scratch directory (`.rsi/<slug>/scratch/NN/`) so parallel subagents never overwrite each other's files. Never pass the task, the user's request, or a spec: the researcher stays objective only if it cannot see what is being built.
+Each brief contains exactly: the role-file line (outside Claude Code), the questions it owns (verbatim from `.questions.md`, plus the key context pointers and the population list), the paths or areas in bounds, the absolute notes path to write (`.rsi/<slug>/notes/NN-<role>-<area>.md`), and, for any subagent that runs scripts or API queries, its own scratch directory (`.rsi/<slug>/scratch/NN/`) so parallel subagents never overwrite each other's files. Never pass the task, the user's request, or a spec: the researcher stays objective only if it cannot see what is being built.
 
 Subagents are read-only on the code: tell them not to edit anything except their notes file. Where the read-only agent still has a shell (Claude Code's `Explore` keeps Bash), check `git status` afterwards and revert anything outside `notes/`.
 
@@ -61,7 +61,7 @@ Read the notes, not the raw code. Where notes contradict each other, or one note
 
 ## 5. Verify
 
-Start one fresh `verifier` subagent with the path to `research.md` and its notes, its own notes path, and nothing about the task. It tries to refute universal and negative claims ("none", "only", "no X offers Y"), the claims the Summary rests on, and contradictions between notes. Fix every refuted or weakened claim in place. Skip this step only for inline answers under ~5 files.
+Start one fresh `research-verifier` subagent with the path to `research.md` and its notes, its own notes path, and nothing about the task. It tries to refute universal and negative claims ("none", "only", "no X offers Y"), the claims the Summary rests on, and contradictions between notes. Fix every refuted or weakened claim in place. Skip this step only for inline answers under ~5 files.
 
 ## 6. Close open questions, once
 

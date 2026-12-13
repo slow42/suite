@@ -11,7 +11,9 @@ Input: slug, one-line feature description. Reads `.rsi/<slug>/research.md` if pr
 
 ## Grilling (the method at every level)
 
-Resolve each open decision for the level with the user, one question at a time, each with your recommended answer; wait for the reply. Use `mattpocock-skills:grilling` if available, otherwise run the loop yourself. If the codebase can answer a question, read it instead of asking. Record every settled decision in the spec's Decisions table, tagged by level.
+Invoke `mattpocock-skills:grilling`: it asks, in rounds, every question whose prerequisites are settled, each with your recommended answer, and waits for the replies before the next round. Without it, run that loop yourself. If the codebase can answer a question, read it instead of asking. Record every settled decision in the spec's Decisions table, tagged by level.
+
+If the repo has a `GLOSSARY.md`, also invoke `mattpocock-skills:domain-modeling` during the Design grilling so new or conflicting terms get resolved there. Don't create a glossary the repo doesn't have. Together these two skills are what `grill-with-docs` runs; that skill is user-only and can't be invoked by an agent.
 
 ## Level 1: Scope (user approves)
 
