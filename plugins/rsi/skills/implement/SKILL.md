@@ -9,7 +9,7 @@ Input: slug. Work from inside the task's worktree.
 
 ## 1. Load
 
-Read `docs/specs/<slug>/spec.md`. Register each task in the agent's task tracker if it has one; do not write a tasks file. Stop if Scope or Design is not `approved`.
+Read `.rsi/<slug>/spec.md`. Register each task in the agent's task tracker if it has one; do not write a tasks file. Stop if Scope or Design is not `approved`.
 
 ## 2. Execute, one PR at a time
 
@@ -23,7 +23,7 @@ Pick an execution mode and tell the user which:
 
 Every task is test-first: invoke `mattpocock-skills:tdd` (failing test, minimal code, passing test, refactor), then commit.
 
-If the code forces a deviation from the spec, update the spec and add a Decisions row saying why. If the deviation touches approved Scope or Design, tell the user before continuing.
+If the code forces a deviation from the spec, update the spec and add a Decisions row saying why. If the deviation touches approved Scope or Design, tell the user before continuing, and if it changes a decision that has an ADR, write a superseding ADR per `rsi:spec`.
 
 ## 3. Coverage
 

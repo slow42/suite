@@ -7,7 +7,7 @@ description: Write the single specification a feature is built from, deciding sc
 
 One document, decided top-down: **Scope → Design → Tasks**. Each level is grilled, written, and (for the first two) approved by the user before the next begins, so a wrong early call never cascades into detail built on it.
 
-Input: slug, one-line feature description. Reads `docs/specs/<slug>/research.md` if present. Output: `docs/specs/<slug>/spec.md`. If it exists, ask once whether to overwrite or amend.
+Input: slug, one-line feature description. Reads `.rsi/<slug>/research.md` if present. Output: `.rsi/<slug>/spec.md` (a working file, never committed) plus any ADRs, which are committed. If the spec exists, ask once whether to overwrite or amend.
 
 ## Grilling (the method at every level)
 
@@ -26,6 +26,17 @@ Grill the shape of the solution, preferring extension of existing components and
 **The last question of this level is always the PR structure**, which the user will be left reviewing: how many PRs, what each contains and why it is its own unit, the order, and which stack on which. Propose a split with reasons (independently reviewable and shippable, small, one concern each, migrations and risky changes isolated), and settle it with the user.
 
 Write the Design section including the PR table. Check every requirement maps to a component and every component serves a requirement. Show it, wait for approval or edits, then mark Design `approved`. A change to an approved level marks the levels below it `draft` again.
+
+### ADRs (after Design is approved)
+
+The spec is not committed; an ADR is how a decision outlives the branch. Write one for each Scope or Design decision that is all three: hard to reverse, surprising to a future reader without context, and the result of a real trade-off between genuine alternatives. Most features need none; never write one for a decision that fails any test. List the candidates with the Design for approval, so the user can add or drop them.
+
+1. Find where the repo keeps ADRs: an `.adr-dir` file (adr-tools), then directories such as `docs/adr`, `docs/adrs`, `docs/decisions`, `docs/architecture/decisions`, `adr`, `decisions`, including per-package ones (search for numbered markdown files with Status, Context and Decision headings). Use the location nearest the code the decision governs.
+2. Match the format the existing ADRs use most: filename and numbering scheme, front matter, headings and their order, status vocabulary, length. Read the two or three most recent ADRs as the model; take the next number.
+3. If the repo has none, ask the user once where ADRs should live, recommending `docs/adr/` with the format from `mattpocock-skills:domain-modeling` (its ADR-FORMAT), or Context / Decision / Consequences if that skill is unavailable.
+4. Write the ADR from the Decisions rows and research findings: context, the alternatives considered and why each lost, the decision, the consequences. Status `Accepted` (or the repo's equivalent). It ships in the first PR of the structure that implements the decision; add a task for it there. Note the ADR path in the decision's Decisions row.
+
+A later change to a decision with an ADR gets a new ADR that supersedes it, in the repo's convention; never rewrite an accepted one.
 
 ## Level 3: Tasks (no approval)
 

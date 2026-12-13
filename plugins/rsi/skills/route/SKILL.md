@@ -36,7 +36,7 @@ The user's answer is final; start the track at once without restating it.
 
 ## 3. Isolate
 
-Runs right after the prompt and before any phase of the track, so research and spec files land on the task's branch. Only when the user chose a new worktree; never edit code on the default branch without one.
+Runs right after the prompt and before any phase of the track. Only when the user chose a new worktree; never edit code on the default branch without one.
 
 1. Already inside a worktree, or the directory is not a git repo: skip this step.
 2. Branch name `<type>/<slug>`: type is `fix`, `feat`, `refactor`, `chore`, or `docs`; slug is 2-4 kebab-case words.
@@ -68,3 +68,4 @@ If a track exposes something bigger than classified (more files than expected, a
 - Code comments say what and why only. Never cite requirements, plan steps, task numbers, or ticket ids in source.
 - Prose (docs, PR bodies, commit bodies) is dense: no restating, no throat-clearing.
 - Ask the user only when blocked on a choice that is theirs; otherwise decide, say what you chose, and continue.
+- Working files (questions, notes, research, spec) live in `.rsi/<slug>/` at the checkout root and are never committed. Before writing the first one, make sure `.rsi/` is ignored: if `git check-ignore -q .rsi/x` fails, append `.rsi/` to the user's global excludes file (`git config --global core.excludesFile`, default `~/.config/git/ignore`) and say so; never add it to the repo's `.gitignore`. They vanish with the worktree; ADRs (see `rsi:spec`) are the durable record.
