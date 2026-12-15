@@ -25,4 +25,5 @@ Run it from the branch you want as the base (usually an up-to-date `main`); the 
 
 - Run inside a git repository.
 - Claude Code switches the session in place via `EnterWorktree`; other agents fall back to `git worktree add` and work from the new directory.
+- Recommended once per machine, so no branch Claude creates (with or without `/wt`) tracks its base: `git config --global branch.autoSetupMerge simple` (track only a same-named remote branch) and `git config --global push.autoSetupRemote true` (first `git push` creates `origin/<branch>`).
 - Linear connector optional — only used when a branch convention wants an issue id and you choose to create one.

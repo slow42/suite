@@ -35,6 +35,8 @@ If the derived name would violate the convention, quote the rule and its source 
 Run this from the base you want — usually an up-to-date `main`; the branch forks off the current HEAD.
 
 - **Claude Code:** call `EnterWorktree` with `name` set to the resolved branch. It creates `.claude/worktrees/<branch>` and switches this session into it.
-- **Other agents:** run `git worktree add .claude/worktrees/<branch> -b <branch>` from the repo root, then work from that directory for the rest of the task (prefix commands with `cd` into it or set the working directory, whichever the agent supports).
+- **Other agents:** run `git worktree add --no-track -b <branch> .claude/worktrees/<branch> [<base>]` from the repo root, then work from that directory for the rest of the task (prefix commands with `cd` into it or set the working directory, whichever the agent supports).
+
+The new branch must not track its base. A branch tracking `origin/main` sends a bare `git push`, or `git push -u origin <branch>`, to `main`. After creating it, run `git rev-parse --abbrev-ref @{u}`; if that names the base, run `git branch --unset-upstream`. Push the first time with `git push -u origin HEAD`.
 
 Confirm the new path and branch, then carry on with the task there.

@@ -43,7 +43,7 @@ Runs right after the prompt and before any phase of the track. Only when the use
 3. Create the worktree at `<repo>/.claude/worktrees/<branch with / replaced by +>/`, branched from the up-to-date default branch.
    - If the `worktree-shortcut:wt` skill is available, use it: it also reads the repo's branch-name rules (hooks, docs) and Linear issue ids, which override the `<type>/<slug>` default above.
    - Claude Code otherwise: use the `EnterWorktree` tool (it prefixes `worktree-` to the branch, so `git branch -m` it to the real name right after).
-   - Other agents: `git worktree add -b <branch> <path> origin/<default>` and work from that path.
+   - Other agents: `git worktree add --no-track -b <branch> <path> origin/<default>` and work from that path. Without `--no-track` the branch tracks the default branch, and `git push` goes there.
 4. Never commit to the default branch, and never merge a PR unless asked.
 
 ## 4. Run the track
