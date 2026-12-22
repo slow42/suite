@@ -32,6 +32,11 @@
       "name": "superpowers-lite",
       "source": "./plugins/superpowers-lite",
       "description": "Curated skills vendored from obra/superpowers v7.0.2 to compose with mattpocock-skills (verification-before-completion, receiving-code-review, dispatching-parallel-agents, finishing-a-development-branch)"
+    },
+    {
+      "name": "nucrev",
+      "source": "./plugins/nucrev",
+      "description": "PR or PR-stack review: lays out every design decision for a ruling, checks drift from the design doc, runs code-review and a thermonuclear quality pass, then posts verified bugs inline plus one summary to GitHub and Slack"
     }
   ]
 }
