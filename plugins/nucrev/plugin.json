@@ -1,0 +1,8 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "nucrev",
+  "description": "PR or PR-stack review: lays out every design decision for a ruling, checks drift from the design doc, runs code-review and a thermonuclear quality pass, then posts verified bugs inline plus one summary to GitHub and Slack",
+  "author": {
+    "name": "slow42"
+  }
+}
