@@ -1,0 +1,7 @@
+{
+  "name": "disk-prune",
+  "description": "Reclaim disk by pruning Docker stacks, images, volumes and build cache, and stale .claude worktrees.",
+  "author": {
+    "name": "slow42"
+  }
+}

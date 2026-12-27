@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Read-only survey of Docker stacks and .claude worktrees. Writes TSVs to $1 (default: mktemp dir) and prints a summary.
+set -uo pipefail
+DISK=${DISK:-$( [ -d /System/Volumes/Data ] && echo /System/Volumes/Data || echo / )}  # macOS data volume, else root
+OUT=${1:-$(mktemp -d)}; mkdir -p "$OUT"; ROOT=${REPOS_ROOT:-$HOME/repos}; MINAGE=${MIN_AGE_DAYS:-7}
+df -h "$DISK" | tail -1 | awk '{print "free: "$4" ("$5" used)"}'
+
+# Docker: stopped compose projects, and worktree paths that still have a running stack.
+if docker info >/dev/null 2>&1; then
+  docker compose ls -a --format json | jq -r '.[] | [.Name, .Status, .ConfigFiles] | @tsv' > "$OUT/stacks.tsv"
+  awk -F'\t' '$2 !~ /running/' "$OUT/stacks.tsv" > "$OUT/stopped.tsv"
+  awk -F'\t' '$2 ~ /running/ {print $3}' "$OUT/stacks.tsv" | tr ',' '\n' \
+    | sed -n 's#^\(.*/\.claude/worktrees/[^/]*\)/.*#\1#p' | sort -u > "$OUT/running_wt.txt"
+  docker system df --format json > "$OUT/dockerdf.json"; docker system df
+  echo "stopped stacks: $(wc -l < "$OUT/stopped.tsv")"
+else
+  echo "docker not running; skipping"; : > "$OUT/running_wt.txt"; : > "$OUT/stopped.tsv"
+fi
+
+# Worktrees: one git repo per .claude/worktrees dir; repo path kept absolute (basenames collide).
+find "$ROOT" -maxdepth 5 -type d -path '*/.claude/worktrees' -not -path '*/.claude/worktrees/*' \
+  | sed 's#/\.claude/worktrees$##' | while read -r r; do git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && echo "$r"; done > "$OUT/repos.txt"
+
+# PR states per repo in parallel; MERGED wins over CLOSED over OPEN for reused branch names.
+: > "$OUT/prs.tsv"
+while read -r r; do
+  ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,state \
+      -q '.[] | "'"$r"'\t\(.headRefName)\t\(.state)"' 2>/dev/null > "$OUT/pr.$$.$RANDOM" ) &
+done < "$OUT/repos.txt"; wait
+cat "$OUT"/pr.* > "$OUT/prs.tsv" 2>/dev/null; rm -f "$OUT"/pr.*
+
+stat_one() { # repo<TAB>path<TAB>branch<TAB>locked
+  IFS=$'\t' read -r r p b l <<< "$1"
+  if [ ! -d "$p" ]; then return; fi
+  ts=$(git -C "$p" log -1 --format=%ct 2>/dev/null || echo 0); age=$(( ($(date +%s) - ts) / 86400 ))
+  st=$(git -C "$p" status --porcelain 2>/dev/null)
+  if [ -z "$st" ]; then dirty=0; untr=0; else dirty=$(grep -vc "^??" <<< "$st"); untr=$(grep -c "^??" <<< "$st"); fi
+  local_only=$(git -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null || echo "?")
+  sz=0
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$r" "$p" "$b" "$age" "$dirty" "$untr" "$local_only" "$sz" "$l"
+}
+export -f stat_one
+while read -r r; do
+  git -C "$r" worktree list --porcelain | awk -v r="$r" '
+    /^worktree /{p=substr($0,10); b="-"; l="no"} /^branch /{b=substr($0,19)} /^locked/{l="yes"}
+    /^$/{ if (p ~ /\/\.claude\/worktrees\//) print r"\t"p"\t"b"\t"l }
+    END{ if (p ~ /\/\.claude\/worktrees\//) print r"\t"p"\t"b"\t"l }' | sort -u
+done < "$OUT/repos.txt" | tr '\n' '\0' | xargs -0 -P 16 -I{} bash -c 'stat_one "$1"' _ {} > "$OUT/wt_raw.tsv"
+
+# Classify. A: PR merged/closed, no tracked edits. B: no PR, no tracked edits, older than MINAGE. KEEP otherwise.
+# Locked (live Claude session) or running stack always KEEP. Trailing * = has untracked files that removal deletes.
+awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
+  FILENAME==ARGV[1] {k=$1"\t"$2; if (!(k in pr) || $3=="MERGED" || ($3=="CLOSED" && pr[k]=="OPEN")) pr[k]=$3; next}
+  FILENAME==ARGV[2] {run[$1]=1; next}
+  { s=pr[$1"\t"$3]; if (s=="") s="noPR"
+    t="KEEP"
+    if ($9=="yes" || ($2 in run) || $5>0) t="KEEP"
+    else if (s=="MERGED" || s=="CLOSED") t="A"
+    else if (s=="noPR" && $4>=min) t="B"
+    if (t!="KEEP" && $6>0) t=t"*"
+    print t, s, $0 }' "$OUT/prs.tsv" "$OUT/running_wt.txt" "$OUT/wt_raw.tsv" \
+  > "$OUT/classified.tsv"
+
+# Bulk PR lists truncate on busy repos: confirm each B candidate by exact head branch, and size only candidates.
+verify() {
+  IFS=$'\t' read -r t s r p b rest <<< "$1"
+  if [[ $t == B* ]]; then
+    st=$(cd "$r" && gh pr list --head "$b" --state all --json state -q '[.[].state] | if index("MERGED") then "MERGED" elif index("OPEN") then "OPEN" elif length>0 then "CLOSED" else "noPR" end' 2>/dev/null)
+    case $st in MERGED|CLOSED) t=A${t#B}; s=$st;; OPEN) t=KEEP; s=OPEN;; esac
+  fi
+  [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0
+  IFS=$'\t' read -ra f <<< "$1"; f[0]=$t; f[1]=$s; f[9]=$sz
+  (IFS=$'\t'; echo "${f[*]}")
+}
+export -f verify
+tr '\n' '\0' < "$OUT/classified.tsv" | xargs -0 -P 16 -I{} bash -c 'verify "$1"' _ {} \
+  | sort -t$'\t' -k1,1 -k10,10nr > "$OUT/worktrees.tsv"
+echo "cols: tier pr repo path branch age_d tracked_dirty untracked local_only_commits MB(candidates only) locked"
+awk -F'\t' '{n[$1]++; s[$1]+=$10} END{for (t in n) printf "tier %-5s %4d worktrees %8.1f GB\n", t, n[t], s[t]/1024}' "$OUT/worktrees.tsv" | sort
+echo "out: $OUT"
