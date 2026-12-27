@@ -24,11 +24,11 @@ fi
 find "$ROOT" -maxdepth 5 -type d -path '*/.claude/worktrees' -not -path '*/.claude/worktrees/*' \
   | sed 's#/\.claude/worktrees$##' | while read -r r; do git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && echo "$r"; done > "$OUT/repos.txt"
 
-# PR states per repo in parallel, same-repo PRs only; OPEN beats MERGED beats CLOSED for reused branch names.
+# PR states per repo in parallel; fork PRs count only when OPEN. OPEN beats MERGED beats CLOSED for reused branch names.
 : > "$OUT/prs.tsv"
 while read -r r; do
   ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,state,isCrossRepository \
-      -q '.[] | select(.isCrossRepository|not) | "'"$r"'\t\(.headRefName)\t\(.state)"' 2>/dev/null > "$OUT/pr.$$.$RANDOM" ) &
+      -q '.[] | select((.isCrossRepository|not) or .state=="OPEN") | "'"$r"'\t\(.headRefName)\t\(.state)"' 2>/dev/null > "$OUT/pr.$$.$RANDOM" ) &
 done < "$OUT/repos.txt"; wait
 cat "$OUT"/pr.* > "$OUT/prs.tsv" 2>/dev/null; rm -f "$OUT"/pr.*
 
@@ -70,8 +70,8 @@ awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
 verify() {
   IFS=$'\t' read -r t s r p b rest <<< "$1"
   if [[ $t == B* ]]; then
-    st=$(cd "$r" && gh pr list --head "$b" --state all --json state,isCrossRepository -q '[.[] | select(.isCrossRepository|not) | .state] | if index("OPEN") then "OPEN" elif index("MERGED") then "MERGED" elif length>0 then "CLOSED" else "noPR" end' 2>/dev/null)
-    case $st in MERGED|CLOSED) t=A${t#B}; s=$st;; OPEN) t=KEEP; s=OPEN;; esac
+    st=$(cd "$r" && gh pr list --head "$b" --state all --json state,isCrossRepository -q 'if any(.[]; .state=="OPEN") then "OPEN" else ([.[] | select(.isCrossRepository|not) | .state] | if index("MERGED") then "MERGED" elif length>0 then "CLOSED" else "noPR" end) end' 2>/dev/null) || st=ERR
+    case $st in MERGED|CLOSED) t=A${t#B}; s=$st;; noPR) ;; *) t=KEEP; s=${st:-ERR};; esac
   fi
   [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0
   IFS=$'\t' read -ra f <<< "$1"; f[0]=$t; f[1]=$s; f[9]=$sz
