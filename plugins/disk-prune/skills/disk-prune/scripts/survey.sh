@@ -8,11 +8,14 @@ df -h "$DISK" | tail -1 | awk '{print "free: "$4" ("$5" used)"}'
 # Docker: stopped compose projects, and worktree paths that still have a running stack.
 if docker info >/dev/null 2>&1; then
   docker compose ls -a --format json | jq -r '.[] | [.Name, .Status, .ConfigFiles] | @tsv' > "$OUT/stacks.tsv"
-  awk -F'\t' '$2 !~ /running/' "$OUT/stacks.tsv" > "$OUT/stopped.tsv"
-  awk -F'\t' '$2 ~ /running/ {print $3}' "$OUT/stacks.tsv" | tr ',' '\n' \
+  awk -F'\t' '{s=$2; gsub(/(exited|created|dead)\([0-9]+\)(, )?/,"",s)} s==""' "$OUT/stacks.tsv" > "$OUT/stopped.tsv"
+  awk -F'\t' '{s=$2; gsub(/(exited|created|dead)\([0-9]+\)(, )?/,"",s)} s!=""{print $3}' "$OUT/stacks.tsv" | tr ',' '\n' \
     | sed -n 's#^\(.*/\.claude/worktrees/[^/]*\)/.*#\1#p' | sort -u > "$OUT/running_wt.txt"
   docker system df --format json > "$OUT/dockerdf.json"; docker system df
   echo "stopped stacks: $(wc -l < "$OUT/stopped.tsv")"
+  # Named volumes no container uses: what --volumes deletes beyond the chosen stacks' own.
+  docker volume ls -q --filter dangling=true > "$OUT/unused_volumes.txt"
+  echo "unused volumes (already orphaned): $(wc -l < "$OUT/unused_volumes.txt") -> $OUT/unused_volumes.txt"
 else
   echo "docker not running; skipping"; : > "$OUT/running_wt.txt"; : > "$OUT/stopped.tsv"
 fi
@@ -21,11 +24,11 @@ fi
 find "$ROOT" -maxdepth 5 -type d -path '*/.claude/worktrees' -not -path '*/.claude/worktrees/*' \
   | sed 's#/\.claude/worktrees$##' | while read -r r; do git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && echo "$r"; done > "$OUT/repos.txt"
 
-# PR states per repo in parallel; MERGED wins over CLOSED over OPEN for reused branch names.
+# PR states per repo in parallel, same-repo PRs only; OPEN beats MERGED beats CLOSED for reused branch names.
 : > "$OUT/prs.tsv"
 while read -r r; do
-  ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,state \
-      -q '.[] | "'"$r"'\t\(.headRefName)\t\(.state)"' 2>/dev/null > "$OUT/pr.$$.$RANDOM" ) &
+  ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,state,isCrossRepository \
+      -q '.[] | select(.isCrossRepository|not) | "'"$r"'\t\(.headRefName)\t\(.state)"' 2>/dev/null > "$OUT/pr.$$.$RANDOM" ) &
 done < "$OUT/repos.txt"; wait
 cat "$OUT"/pr.* > "$OUT/prs.tsv" 2>/dev/null; rm -f "$OUT"/pr.*
 
@@ -33,7 +36,9 @@ stat_one() { # repo<TAB>path<TAB>branch<TAB>locked
   IFS=$'\t' read -r r p b l <<< "$1"
   if [ ! -d "$p" ]; then return; fi
   ts=$(git -C "$p" log -1 --format=%ct 2>/dev/null || echo 0); age=$(( ($(date +%s) - ts) / 86400 ))
-  st=$(git -C "$p" status --porcelain 2>/dev/null)
+  st=$(git -C "$p" status --porcelain 2>/dev/null) || { printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\n' "$r" "$p" "$b" "$l"; return; }
+  if [ "$b" = - ] && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1 2>/dev/null)" ]; then
+    printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\n' "$r" "$p" "$b" "$l"; return; fi
   if [ -z "$st" ]; then dirty=0; untr=0; else dirty=$(grep -vc "^??" <<< "$st"); untr=$(grep -c "^??" <<< "$st"); fi
   local_only=$(git -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null || echo "?")
   sz=0
@@ -48,13 +53,13 @@ while read -r r; do
 done < "$OUT/repos.txt" | tr '\n' '\0' | xargs -0 -P 16 -I{} bash -c 'stat_one "$1"' _ {} > "$OUT/wt_raw.tsv"
 
 # Classify. A: PR merged/closed, no tracked edits. B: no PR, no tracked edits, older than MINAGE. KEEP otherwise.
-# Locked (live Claude session) or running stack always KEEP. Trailing * = has untracked files that removal deletes.
+# Locked (live agent session), running stack, failed git status (-1), or unreachable detached HEAD (-1) always KEEP. Trailing * = has untracked files that removal deletes.
 awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
-  FILENAME==ARGV[1] {k=$1"\t"$2; if (!(k in pr) || $3=="MERGED" || ($3=="CLOSED" && pr[k]=="OPEN")) pr[k]=$3; next}
+  FILENAME==ARGV[1] {k=$1"\t"$2; if (!(k in pr) || $3=="OPEN" || ($3=="MERGED" && pr[k]=="CLOSED")) pr[k]=$3; next}
   FILENAME==ARGV[2] {run[$1]=1; next}
   { s=pr[$1"\t"$3]; if (s=="") s="noPR"
     t="KEEP"
-    if ($9=="yes" || ($2 in run) || $5>0) t="KEEP"
+    if ($9=="yes" || ($2 in run) || $5!=0) t="KEEP"
     else if (s=="MERGED" || s=="CLOSED") t="A"
     else if (s=="noPR" && $4>=min) t="B"
     if (t!="KEEP" && $6>0) t=t"*"
@@ -65,7 +70,7 @@ awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
 verify() {
   IFS=$'\t' read -r t s r p b rest <<< "$1"
   if [[ $t == B* ]]; then
-    st=$(cd "$r" && gh pr list --head "$b" --state all --json state -q '[.[].state] | if index("MERGED") then "MERGED" elif index("OPEN") then "OPEN" elif length>0 then "CLOSED" else "noPR" end' 2>/dev/null)
+    st=$(cd "$r" && gh pr list --head "$b" --state all --json state,isCrossRepository -q '[.[] | select(.isCrossRepository|not) | .state] | if index("OPEN") then "OPEN" elif index("MERGED") then "MERGED" elif length>0 then "CLOSED" else "noPR" end' 2>/dev/null)
     case $st in MERGED|CLOSED) t=A${t#B}; s=$st;; OPEN) t=KEEP; s=OPEN;; esac
   fi
   [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0

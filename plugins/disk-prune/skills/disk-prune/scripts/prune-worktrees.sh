@@ -9,9 +9,13 @@ repos=(); ok=0
 while read -r p; do
   [ -d "$p" ] || { echo "SKIP missing: $p"; continue; }
   r=${p%/.claude/worktrees/*}
-  if git -C "$r" worktree list --porcelain | awk -v p="$p" '$0=="worktree "p{f=1;next} /^worktree /{f=0} f&&/^locked/{x=1} END{exit !x}'; then
+  wl=$(git -C "$r" worktree list --porcelain 2>/dev/null) || { echo "SKIP worktree list failed: $p"; continue; }
+  grep -qxF "worktree $p" <<< "$wl" || { echo "SKIP not a registered worktree: $p"; continue; }
+  if awk -v p="$p" '$0=="worktree "p{f=1;next} /^worktree /{f=0} f&&/^locked/{x=1} END{exit !x}' <<< "$wl"; then
     echo "SKIP locked: $p"; continue; fi
-  st=$(git -C "$p" status --porcelain 2>/dev/null)
+  st=$(git -C "$p" status --porcelain 2>/dev/null) || { echo "SKIP status failed: $p"; continue; }
+  if ! git -C "$p" symbolic-ref -q HEAD >/dev/null && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1)" ]; then
+    echo "SKIP detached HEAD not on any ref: $p"; continue; fi
   if grep -qv '^??' <<< "$st" && [ -n "$st" ]; then echo "SKIP tracked edits: $p"; continue; fi
   if [ $UNTR_OK = 0 ] && grep -q '^??' <<< "$st"; then echo "SKIP untracked files: $p"; continue; fi
   mkdir -p "$r/.claude/worktrees/.trash" && mv "$p" "$r/.claude/worktrees/.trash/$(basename "$p").$$" && ok=$((ok+1)) && repos+=("$r")
