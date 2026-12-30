@@ -103,9 +103,9 @@
       "description": "PR or PR-stack review: lays out every design decision for a ruling, checks drift from the design doc, runs code-review and a thermonuclear quality pass, then posts verified bugs inline plus one summary to GitHub and Slack"
     },
     {
-      "name": "worktree-deps",
-      "source": "./plugins/worktree-deps",
-      "description": "Before a dependency install in a Claude Code worktree, copy-on-write clone node_modules and .venv from a checkout with identical lockfiles instead of a multi-GB fresh install"
+      "name": "machine-hygiene",
+      "source": "./plugins/machine-hygiene",
+      "description": "Keep a dev machine lean: the disk-prune skill reclaims disk from Docker and stale .claude worktrees, and a Claude Code hook copy-on-write clones node_modules/.venv into new worktrees instead of multi-GB fresh installs."
     }
   ]
 }
