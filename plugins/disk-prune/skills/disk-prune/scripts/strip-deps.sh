@@ -5,9 +5,9 @@
 set -uo pipefail
 here=$(dirname "$0"); . "$here/lib.sh"
 paths=$(cat); [ -n "$paths" ] || { echo "nothing to strip"; exit 0; }
-repos=$(while read -r d; do if [ -e "$d" ]; then repo_of "$d" || :; fi; done <<< "$paths" | sort -u) \
+repos=$(printf '%s\n' "$paths" | while read -r d; do if [ -e "$d" ]; then repo_of "$d" || :; fi; done | sort -u) \
   || { echo "ABORT: listing repos failed"; exit 1; }
-busy=$(tr '\n' '\0' <<< "$repos" | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
+busy=$(printf '%s\n' "$repos" | tr '\n' '\0' | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
 trashes=(); ok=0
 while read -r d; do
   [ -e "$d" ] || continue   # its worktree was removed in the same run
@@ -19,6 +19,6 @@ while read -r d; do
   busy_now "$(repo_of "$w")" "$w" && { echo "SKIP in use (re-check): $d"; continue; }
   t=$(new_trash "$(repo_of "$w")") || { echo "SKIP unsafe trash location: $d"; continue; }
   if mv "$d" "$t/"; then trashes+=("$t"); ok=$((ok+1)); else rmdir "$t" 2>/dev/null; echo "SKIP move failed: $d (check $t)"; fi
-done <<< "$paths"
+done < <(printf '%s\n' "$paths")   # not a here-string, which needs temp space
 echo "stripped: $ok dirs (space frees as background delete runs; reinstall deps before using those worktrees)"
 bg_delete "${trashes[@]:-}"

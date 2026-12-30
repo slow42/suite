@@ -9,11 +9,13 @@ Survey read-only, let the user pick, then delete in parallel while charting free
 
 ## 1. Survey (~1 min)
 
+If free space is ~0 the survey cannot write its files, so first free some with steps that need no temp files, after the user agrees: delete leftover trash (`ls -d <repo>/.claude/worktrees/.trash-* | bash scripts/prune-trash.sh`), then `bash scripts/prune-docker.sh --build-cache --images`. Then survey as usual.
+
 Run `bash scripts/survey.sh $D` in the foreground, then `bash scripts/disk-chart.sh plan $D` and show its histogram. Worktrees are found under `$REPOS_ROOT` (default `~/repos`); rows land in `$D/worktrees.tsv`, stopped stacks in `$D/stopped.tsv`, their named volumes and sizes in `$D/stack_volumes.tsv` (project, status, volume, size; `-` none, `?` unknown).
 
 Tiers (branches are always kept, so committed work survives every tier):
-- **A**: no tracked edits, and either the PR is merged or closed, or there is no PR and HEAD is already on another branch (`pr` column `on:<ref>`, typically a finished subagent worktree) and the worktree is a day old.
-- **B**: no PR, no tracked edits, last commit ≥7 days (`MIN_AGE_DAYS`). `local_only_commits` > 0 means work lives only in the branch: say so.
+- **A**: no tracked edits, and either the PR is merged or closed and HEAD is its head commit or behind it (a reused branch name with newer commits counts as no PR), or there is no PR and HEAD is already on another branch (`pr` column `on:<ref>`, typically a finished subagent worktree) and the worktree is a day old.
+- **B**: no PR, no tracked edits, last commit ≥7 days (`MIN_AGE_DAYS`) and the worktree is a day old (unknown creation time, `born_d` 0, is never B). `local_only_commits` > 0 means work lives only in the branch: say so.
 - **`*` suffix**: has untracked files that removal deletes. List them with `git -C <path> status --porcelain --untracked-files=normal`.
 - **KEEP**: open PR, tracked edits, recent, in use, detached HEAD no ref contains, a nested worktree inside, initialized submodules (their commits would be lost), or a git/gh call failed. Never offer these.
 - **In use** (`$D/inuse.txt`, from `scripts/inuse.sh`): a process has its cwd inside, git has it locked, any compose stack's config or any container's bind mount (running or stopped) is inside it, or a non-deps file changed in the last `RECENT_MIN` minutes (default 360). Every apply script re-checks this. To remove a worktree held by a stack, remove that stack first, then re-run the survey. Removing containers lifts this protection even when volumes are kept, so warn that data bind-mounted inside the worktree becomes deletable. With Docker not running these references are invisible: start it first if stacks must be protected.

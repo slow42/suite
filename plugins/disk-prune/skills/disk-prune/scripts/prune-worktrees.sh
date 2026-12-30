@@ -8,9 +8,9 @@ set -uo pipefail
 here=$(dirname "$0"); . "$here/lib.sh"
 UNTR_OK=0; [ "${1:-}" = "--untracked-ok" ] && UNTR_OK=1
 paths=$(cat); [ -n "$paths" ] || { echo "nothing to remove"; exit 0; }
-repos=$(while read -r p; do if [ -d "$p" ]; then repo_of "$p" || :; fi; done <<< "$paths" | sort -u) \
+repos=$(printf '%s\n' "$paths" | while read -r p; do if [ -d "$p" ]; then repo_of "$p" || :; fi; done | sort -u) \
   || { echo "ABORT: listing repos failed"; exit 1; }
-busy=$(tr '\n' '\0' <<< "$repos" | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
+busy=$(printf '%s\n' "$repos" | tr '\n' '\0' | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
 trashes=(); ok=0
 while read -r p; do
   [ -d "$p" ] || { echo "SKIP missing: $p"; continue; }
@@ -31,6 +31,6 @@ while read -r p; do
   if git -C "$r" worktree remove "$p"; then trashes+=("$t"); ok=$((ok+1))
   elif mv "$t/$(basename "$p")" "$p"; then rmdir "$t" 2>/dev/null; echo "SKIP metadata removal failed, restored: $p"
   else : > "$t/.keep"; echo "SKIP metadata removal and restore failed, NOT deleted, worktree is now at: $t/$(basename "$p")"; fi
-done <<< "$paths"
+done < <(printf '%s\n' "$paths")   # not a here-string, which needs temp space
 echo "removed: $ok (space frees as background delete runs)"
 bg_delete "${trashes[@]:-}"

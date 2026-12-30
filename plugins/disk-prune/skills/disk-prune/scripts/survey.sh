@@ -22,9 +22,9 @@ if [ $ds = 0 ]; then
       printf '%s\t%s\t?\t?\n' "$name" "$status"
     elif [ -z "$vols" ]; then printf '%s\t%s\t-\t0B\n' "$name" "$status"
     else while IFS= read -r v; do
-        size=$(jq -r --arg v "$v" '.Volumes[] | select(.Name==$v) | .Size' <<< "$dfv" 2>/dev/null)
+        size=$(printf '%s\n' "$dfv" | jq -r --arg v "$v" '.Volumes[] | select(.Name==$v) | .Size' 2>/dev/null)
         printf '%s\t%s\t%s\t%s\n' "$name" "$status" "$v" "${size:-?}"
-      done <<< "$vols"; fi
+      done < <(printf '%s\n' "$vols"); fi
   done < "$OUT/stopped.tsv" > "$OUT/stack_volumes.tsv"
   awk -F'\t' '{printf "  %s  %s  volume %s %s\n", $1, $2, $3, $4}' "$OUT/stack_volumes.tsv"
   # Orphaned named volumes, minus any belonging to a listed stack: those are only deleted by that stack's own answer.
@@ -66,17 +66,17 @@ tr '\n' '\0' < "$OUT/repos.txt" | xargs -0 bash "$(dirname "$0")/inuse.sh" > "$O
   || { echo "in-use check failed; refusing to classify worktrees" >&2; exit 1; }
 sort -u -o "$OUT/inuse.txt" "$OUT/inuse.txt" || { echo "writing in-use list failed" >&2; exit 1; }
 
-# PR states per repo in parallel; fork PRs count only when OPEN. OPEN beats MERGED beats CLOSED for reused branch names.
+# PR states and head shas per repo in parallel; fork PRs count only when OPEN. OPEN beats MERGED beats CLOSED for reused branch names.
 # openprs.tsv holds every open PR (repo, head branch, head sha) plus a `repo<TAB><TAB>` row when that repo's list is complete.
 PRDIR=$(mktemp -d) || exit 1; trap 'rm -rf "$PRDIR"' EXIT
 i=0
 while IFS= read -r r; do
   i=$((i+1))
-  ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,state,isCrossRepository \
-      -q '.[] | select((.isCrossRepository|not) or .state=="OPEN") | "'"$r"'\t\(.headRefName)\t\(.state)"' 2>/dev/null > "$PRDIR/all.$i" ) &
+  ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,headRefOid,state,isCrossRepository \
+      -q '.[] | select((.isCrossRepository|not) or .state=="OPEN") | "'"$r"'\t\(.headRefName)\t\(.state)\t\(.headRefOid)"' 2>/dev/null > "$PRDIR/all.$i" ) &
   ( open=$(cd "$r" && gh pr list --state open --limit 10000 --json headRefName,headRefOid -q '.[] | [.headRefName, .headRefOid] | @tsv' 2>/dev/null) \
-      && [ "$(grep -c . <<< "$open")" -lt 10000 ] \
-      && { { [ -z "$open" ] || awk -v r="$r" '{print r"\t"$0}' <<< "$open"; } && printf '%s\t\t\n' "$r"; } > "$PRDIR/open.$i" ) &
+      && [ "$(printf '%s\n' "$open" | grep -c .)" -lt 10000 ] \
+      && { { [ -z "$open" ] || printf '%s\n' "$open" | awk -v r="$r" '{print r"\t"$0}'; } && printf '%s\t\t\n' "$r"; } > "$PRDIR/open.$i" ) &
 done < "$OUT/repos.txt"; wait
 cat "$PRDIR"/all.* > "$OUT/prs.tsv" 2>/dev/null
 : > "$OUT/openprs.tsv" || exit 1   # a partial copy could keep a repo's complete marker but lose its PRs
@@ -86,7 +86,7 @@ for f in "$PRDIR"/open.*; do
 done
 
 stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branch holding HEAD, or -) and born_d
-  IFS=$'\t' read -r r p b l nest <<< "$1"
+  IFS=$'\t' read -r r p b l nest < <(printf '%s\n' "$1")
   if [ ! -d "$p" ]; then return; fi
   ts=$(git -C "$p" log -1 --no-show-signature --format=%ct 2>/dev/null)
   case $ts in ''|*[!0-9]*) age=0 ;; *) age=$(( ($(date +%s) - ts) / 86400 )) ;; esac   # unreadable date counts as new
@@ -97,7 +97,7 @@ stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branc
     printf '%s\t%s\t%s\t%s\t-1\t0\t?\t0\t%s\tnested-worktree\t0\n' "$r" "$p" "$b" "$age" "$l"; return; fi
   if has_submodules "$p"; then
     printf '%s\t%s\t%s\t%s\t-1\t0\t?\t0\t%s\tsubmodules\t0\n' "$r" "$p" "$b" "$age" "$l"; return; fi
-  if [ -z "$st" ]; then dirty=0; untr=0; else dirty=$(grep -vc "^??" <<< "$st"); untr=$(grep -c "^??" <<< "$st"); fi
+  if [ -z "$st" ]; then dirty=0; untr=0; else dirty=$(printf '%s\n' "$st" | grep -vc "^??"); untr=$(printf '%s\n' "$st" | grep -c "^??"); fi
   local_only=$(git -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null || echo "?")
   sz=0
   on=$(git -C "$p" for-each-ref --contains HEAD --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null \
@@ -121,20 +121,32 @@ while read -r r; do
         print r"\t"q"\t"b[i]"\t"l[i]"\t"nest } }'
 done < "$OUT/repos.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'stat_one "$1"' _ > "$OUT/wt_raw.tsv"
 
-# Classify. A: PR merged/closed, or no PR and HEAD already on another branch (finished subagent work) and the worktree is a day old;
-# no tracked edits either way. B: no PR, no tracked edits, older than MINAGE. KEEP otherwise.
+# covers <worktree> <sha>: HEAD is the PR head or behind it; false when the sha is not present locally.
+covers() { git -C "$1" merge-base --is-ancestor HEAD "$2" 2>/dev/null; }
+
+# PR states that apply to each worktree (path, state): a merged/closed PR of a reused branch name counts only if it covers HEAD.
+awk -F'\t' -v OFS='\t' '
+  FILENAME==ARGV[1] {h[$1"\t"$2]=h[$1"\t"$2] $3" "($4==""?"-":$4)" "; next}
+  ($1"\t"$3) in h {n=split(h[$1"\t"$3],a," "); for (i=1;i<n;i+=2) print a[i], a[i+1], $2}' "$OUT/prs.tsv" "$OUT/wt_raw.tsv" \
+  | while IFS=$'\t' read -r s oid p; do
+      [ "$s" = OPEN ] || covers "$p" "$oid" || continue
+      printf '%s\t%s\n' "$p" "$s"
+    done > "$OUT/wt_prs.tsv"
+
+# Classify. A: PR merged/closed with HEAD in it, or no PR and HEAD already on another branch (finished subagent work) and the worktree is a day old;
+# no tracked edits either way. B: no PR, no tracked edits, older than MINAGE and the worktree a day old. KEEP otherwise.
 # In use (process cwd inside, lock, any stack or container), failed git status (-1), or unreachable detached HEAD (-1) always KEEP. Trailing * = has untracked files that removal deletes.
 awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
-  FILENAME==ARGV[1] {k=$1"\t"$2; if (!(k in pr) || $3=="OPEN" || ($3=="MERGED" && pr[k]=="CLOSED")) pr[k]=$3; next}
+  FILENAME==ARGV[1] {if (!($1 in pr) || $2=="OPEN" || ($2=="MERGED" && pr[$1]=="CLOSED")) pr[$1]=$2; next}
   FILENAME==ARGV[2] {busy[$1]=1; next}
-  { s=pr[$1"\t"$3]; if (s=="") s="noPR"
+  { s=pr[$2]; if (s=="") s="noPR"
     t="KEEP"
     if ($9=="yes" || ($2 in busy) || $5!=0) t="KEEP"
     else if (s=="MERGED" || s=="CLOSED") t="A"
     else if (s=="noPR" && $10!="-" && $11>=1) {t="A"; s="on:"$10}
-    else if (s=="noPR" && $4>=min) t="B"
+    else if (s=="noPR" && $4>=min && $11>=1) t="B"   # born 0 also means unknown
     if (t!="KEEP" && $6>0) t=t"*"
-    print t, s, $0 }' "$OUT/prs.tsv" "$OUT/inuse.txt" "$OUT/wt_raw.tsv" \
+    print t, s, $0 }' "$OUT/wt_prs.tsv" "$OUT/inuse.txt" "$OUT/wt_raw.tsv" \
   > "$OUT/classified.tsv"
 
 # open_pr <repo> <worktree> <branch> <on_ref>: 0 an open PR covers it (by any branch name it goes by, or head sha),
@@ -144,7 +156,7 @@ open_pr() {
   head=$(git -C "$p" rev-parse HEAD 2>/dev/null) || return 2
   up=$(git -C "$r" config "branch.$b.merge" 2>/dev/null)
   refs=$(git -C "$p" for-each-ref --points-at HEAD --format='%(refname)' refs/heads refs/remotes 2>/dev/null) || return 2
-  names=$(printf '%s\n' "$b" "${up#refs/heads/}" "$on" "${on#*/}"; sed -e 's#^refs/heads/##' -e 's#^refs/remotes/[^/]*/##' <<< "$refs")
+  names=$(printf '%s\n' "$b" "${up#refs/heads/}" "$on" "${on#*/}"; printf '%s\n' "$refs" | sed -e 's#^refs/heads/##' -e 's#^refs/remotes/[^/]*/##')
   NAMES=$names awk -F'\t' -v r="$r" -v h="$head" '
     BEGIN{n=split(ENVIRON["NAMES"],a,"\n"); for(i=1;i<=n;i++) if (a[i]!="" && a[i]!="-" && a[i]!="HEAD") want[a[i]]=1}
     $1==r && $2=="" {ok=1} $1==r && $2!="" && (($2 in want) || $3==h) {hit=1}
@@ -154,21 +166,31 @@ open_pr() {
 # Bulk PR lists truncate on busy repos: confirm each no-PR candidate (B, on:<ref>) by exact head branch, and size only candidates.
 verify() {
   [ -n "$1" ] || return 0   # GNU xargs runs once on empty input
-  IFS=$'\t' read -r t s r p b rest <<< "$1"
-  IFS=$'\t' read -ra f <<< "$1"
+  IFS=$'\t' read -r t s r p b rest < <(printf '%s\n' "$1")
+  IFS=$'\t' read -ra f < <(printf '%s\n' "$1")
   if [ "$t" != KEEP ]; then
     open_pr "$r" "$p" "$b" "${f[11]}"
     case $? in 0) t=KEEP; s=OPEN ;; 1) ;; *) t=KEEP; s=ERR ;; esac
   fi
   if [[ $t != KEEP && ( $t == B* || $s == on:* ) ]]; then
-    st=$(cd "$r" && gh pr list --head "$b" --state all --json state,isCrossRepository -q 'if any(.[]; .state=="OPEN") then "OPEN" else ([.[] | select(.isCrossRepository|not) | .state] | if index("MERGED") then "MERGED" elif length>0 then "CLOSED" else "noPR" end) end' 2>/dev/null) || st=ERR
-    case $st in MERGED|CLOSED) t=A${t#[AB]}; s=$st;; noPR) ;; *) t=KEEP; s=${st:-ERR};; esac
+    prs=$(cd "$r" && gh pr list --head "$b" --state all --json state,isCrossRepository,headRefOid \
+      -q '.[] | select(.state=="OPEN" or (.isCrossRepository|not)) | [.state, .headRefOid] | @tsv' 2>/dev/null) || prs=ERR
+    st=""
+    while IFS=$'\t' read -r state oid; do
+      case $state in
+        '') ;;
+        OPEN) st=OPEN; break ;;
+        MERGED|CLOSED) covers "$p" "$oid" && { [ "$st" = MERGED ] || st=$state; } ;;
+        *) st=ERR; break ;;
+      esac
+    done < <(printf '%s\n' "$prs")
+    case $st in MERGED|CLOSED) t=A${t#[AB]}; s=$st;; '') ;; *) t=KEEP; s=$st;; esac
   fi
   [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0
   f[0]=$t; f[1]=$s; f[9]=$sz
   (IFS=$'\t'; echo "${f[*]}")
 }
-export OUT; export -f verify open_pr
+export OUT; export -f verify open_pr covers
 tr '\n' '\0' < "$OUT/classified.tsv" | xargs -0 -n1 -P 16 bash -c 'verify "$1"' _ \
   | sort -t$'\t' -k1,1 -k10,10nr > "$OUT/worktrees.tsv"
 echo "cols: tier pr repo path branch age_d tracked_dirty untracked local_only_commits MB(candidates only) locked on_ref born_d"
@@ -177,7 +199,7 @@ awk -F'\t' '{n[$1]++; s[$1]+=$10} END{for (t in n) printf "tier %-5s %4d worktre
 # Regenerable dirs (gitignored deps and caches) in every worktree not in use, removal candidates included.
 deps_one() {
   p=$1; [ -n "$p" ] || return 0
-  find "$p" -maxdepth 4 -name .git -prune -o -type d \( -name node_modules -o -name .venv -o -name venv -o -name .mypy_cache \
+  find "$p" -maxdepth 4 \( -name .git -o -name .claude \) -prune -o -type d \( -name node_modules -o -name .venv -o -name venv -o -name .mypy_cache \
       -o -name .pytest_cache -o -name .ruff_cache -o -name .next -o -name .turbo \) -prune -print 2>/dev/null \
     | while read -r d; do
         [ -L "$d" ] && continue; git -C "$p" check-ignore -q "${d#"$p"/}" 2>/dev/null || continue

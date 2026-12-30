@@ -24,7 +24,7 @@ case ${1:-} in
 plan)
   d=$2; echo "Reclaimable by option (GB; tier * = has untracked files):"
   {
-    [ -s "$d/dockerdf.json" ] && jq -r '[.Type, .Reclaimable] | @tsv' "$d/dockerdf.json" | awk -F'\t' '
+    [ -s "$d/dockerdf.json" ] && jq -r 'select(.Type != "Containers") | [.Type, .Reclaimable] | @tsv' "$d/dockerdf.json" | awk -F'\t' '
       {split($2,a," "); s=a[1]; u=s; gsub(/[0-9.]/,"",u); x=s+0
        g=(u=="TB")?x*1024:(u=="GB")?x:(u=="MB")?x/1024:(u=="kB"||u=="KB")?x/1048576:x/1073741824
        if (g>=0.05) printf "docker %s\t%.2f\n", tolower($1), g}'
@@ -48,6 +48,6 @@ report)
   lo=$(awk -F'\t' 'NR==1{a=b=$2} {if($2<a)a=$2; if($2>b)b=$2} END{d=b-a; if(d<1)d=1; x=a-d/3; printf "%.1f", (x<0)?0:x}' "$log")
   echo "Free space on $DISK over time (GB of $(total_gb); axis starts at $lo GB; last column = change since start):"
   awk -v s="$step" -v n="$n" '(NR-1)%s==0 || NR==n' "$log" | bars GB "$lo" 1
-  awk -F'\t' 'NR==1{a=$2} {b=$2} END{printf "before %.1f GB free -> after %.1f GB free (+%.1f GB)\n", a, b, b-a}' "$log" ;;
+  awk -F'\t' 'NR==1{a=$2} {b=$2} END{printf "before %.1f GB free -> after %.1f GB free (%+.1f GB)\n", a, b, b-a}' "$log" ;;
 *) sed -n '2,5p' "$0"; exit 2 ;;
 esac

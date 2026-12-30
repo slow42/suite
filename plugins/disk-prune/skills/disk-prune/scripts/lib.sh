@@ -1,6 +1,9 @@
 # Sourced by the other scripts. Trash dirs are per run, inside a verified physical <repo>/.claude/worktrees, and only
 # the exact dirs this run created are ever deleted.
 
+# Keeps `git status` from rewriting the index, which fails the whole command on a full disk.
+export GIT_OPTIONAL_LOCKS=0
+
 # has_line <text> <line>: exact whole-line match in pure bash, since here-strings need temp space that a full disk lacks.
 has_line() { case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) return 0 ;; esac; return 1; }
 
@@ -16,14 +19,14 @@ worktree_of() {
   r=$(repo_of "$w") || return 1
   [ "$(dirname "$w")" = "$r/.claude/worktrees" ] || return 1
   local wl; wl=$(git -C "$r" worktree list --porcelain 2>/dev/null) || return 1   # captured: grep -q on a pipe SIGPIPEs git
-  grep -qxF "worktree $w" <<< "$wl" && echo "$w"
+  has_line "$wl" "worktree $w" && echo "$w"
 }
 
 # docker_state: 0 daemon up, 1 docker absent or daemon confirmed not running, 2 unknown (callers must fail closed).
 docker_state() {
   command -v docker >/dev/null 2>&1 || return 1
   local out; out=$(docker version --format '{{.Server.Version}}' 2>&1) && return 0   # `docker info` can exit 0 with no daemon
-  grep -qE 'Cannot connect to the Docker daemon|connect: (no such file or directory|connection refused)' <<< "$out" && return 1
+  case $out in *'Cannot connect to the Docker daemon'*|*'connect: no such file or directory'*|*'connect: connection refused'*) return 1 ;; esac
   return 2
 }
 
