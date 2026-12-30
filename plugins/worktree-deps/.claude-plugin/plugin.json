@@ -1,6 +1,6 @@
 {
   "name": "worktree-deps",
-  "description": "Claude Code worktrees get copy-on-write clones of node_modules and .venv from a checkout with identical lockfiles instead of multi-GB fresh installs",
+  "description": "Before a dependency install in a Claude Code worktree, copy-on-write clone node_modules and .venv from a checkout with identical lockfiles instead of a multi-GB fresh install",
   "author": {
     "name": "slow42"
   }

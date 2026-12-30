@@ -27,7 +27,7 @@ codex plugin add <name>@suite
 | context-analysis | local | Diagnose and cut context/token bloat (MCP tools, memory files) | ✓ | ✓ | ✓ |
 | git-protect | local | Block direct commits to main/master | ✓ | trust once¹ | — |
 | worktree-shortcut | local | `/wt [task]` creates a task-scoped worktree+branch and switches into it | ✓ | ✓ | ✓ |
-| worktree-deps | local | Hooks (Claude-only) that give every new Claude Code worktree copy-on-write clones of `node_modules`/`.venv` from a checkout with identical lockfiles instead of multi-GB fresh installs | ✓ | — | — |
+| worktree-deps | local | Hook (Claude-only) that, before a dependency install in a `.claude/worktrees` checkout, copy-on-write clones `node_modules`/`.venv` from a checkout with identical lockfiles and a current install, instead of multi-GB fresh installs | ✓ | — | — |
 | suite-dev | local | Add plugins and skills to this marketplace | ✓ | ✓ | ✓ |
 | project-memory | vendored from anthropics/claude-plugins-official | Audit and update CLAUDE.md | ✓ | ✓ | — |
 | code-review | anthropics/claude-plugins-official | PR code review | ✓ | —² | — |

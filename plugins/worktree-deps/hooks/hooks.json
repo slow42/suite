@@ -1,24 +1,14 @@
 {
-  "description": "Create and remove Claude Code worktrees with copy-on-write dependency clones instead of fresh installs",
+  "description": "Clone node_modules/.venv into a worktree before a dependency install instead of reinstalling",
   "hooks": {
-    "WorktreeCreate": [
+    "PreToolUse": [
       {
+        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree_create.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/clone_deps.py\"",
             "timeout": 300
-          }
-        ]
-      }
-    ],
-    "WorktreeRemove": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree_remove.py\"",
-            "timeout": 60
           }
         ]
       }
