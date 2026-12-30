@@ -180,7 +180,11 @@ def cow_supported(src_dir: Path, dst_dir: Path) -> bool:
     probe = next((p for p in src_dir.rglob("*") if p.is_file() and not p.is_symlink()), None) if src_dir.is_dir() else None
     if probe is None:
         return False
-    target = dst_dir / f".wtdeps-probe-{os.getpid()}"
+    try:
+        stage = tempfile.mkdtemp(dir=dst_dir, prefix=".wtdeps-probe-")
+    except OSError:
+        return False
+    target = Path(stage) / "probe"
     try:
         if sys.platform == "darwin":
             libc = ctypes.CDLL(None, use_errno=True)
@@ -189,8 +193,7 @@ def cow_supported(src_dir: Path, dst_dir: Path) -> bool:
     except (OSError, AttributeError):
         return False
     finally:
-        if os.path.lexists(target):
-            os.unlink(target)
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def clone_into(src: Path, dst: Path, src_root: Path, dst_root: Path, finish=None) -> bool:
