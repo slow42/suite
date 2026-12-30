@@ -147,6 +147,8 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
     if prog == "cd":
         p = Path(os.path.expanduser(rest[0])) if rest else Path.home()
         return "cd", (p if p.is_absolute() else here / p)
+    if prog in ("source", ".") and rest and Path(rest[0]).name == "activate":
+        return "activate", here
     if prog == "rm" and any(Path(a).name in DEP_DIRS for a in rest):
         return "rm-deps", here  # the command clears deps itself: a clone would be deleted at once
     keys = {a.split("=", 1)[0] for a in rest}
@@ -165,8 +167,10 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
             return "npm-ci", here
         if sub in ("install", "i", "add"):
             return "npm-install", here
+    # A bare pip/python resolves from PATH and only uses the project venv once one is activated.
+    bare = "pip" if "/" in argv[0] else "pip-bare"
     if re.fullmatch(r"pip3?(\.\d+)?", prog) and "install" in rest:
-        return "pip", here
+        return bare, here
     if prog == "virtualenv":
         return "venv", here
     if prog == "uv":
@@ -189,7 +193,7 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
         if mod in (["venv"], ["virtualenv"]):
             return "venv", here
         if mod == ["pip"] and "install" in rest:
-            return "pip", here
+            return bare, here
     return "other", here
 
 
@@ -356,17 +360,37 @@ def npm_spec_of(files: list[str], lock: str) -> list[str]:
     return next((g[2] for g in npm_groups(files) if g[0] == lock), [])
 
 
-def workspace_targets(base: Path, lock_name: str, lock_dir: str) -> list[str] | None:
+def workspace_targets(base: Path, lock_name: str, lock_dir: str, files: list[str] = ()) -> list[str] | None:
     """node_modules dirs npm installs for this lockfile: the project's own plus each workspace's (the lockfile's
     non-node_modules package keys), so stray nested package.json dirs are never cloned."""
     try:
-        pkgs = json.loads((base / lock_name).read_text()).get("packages", {})
-    except (OSError, ValueError):
+        name = lock_name if (base / lock_name).is_file() else next(n for n in NPM_LOCKS if (base / n).is_file())
+        pkgs = json.loads((base / name).read_text()).get("packages", {})
+    except (OSError, ValueError, StopIteration):
         return None
     pre = f"{lock_dir}/" if lock_dir else ""
+    own_locks = {_dir(f) for f in files if f.rsplit("/", 1)[-1] in NPM_LOCKS}
     # file:../x dependencies appear as ../x keys: those projects aren't this lockfile's to clone.
     inside_keys = [k for k in pkgs if k and "node_modules" not in k and not k.startswith(("/", "..")) and "/../" not in f"/{k}/"]
-    return sorted({f"{pre}node_modules"} | {f"{pre}{k}/node_modules" for k in inside_keys})
+    # A file: dependency with its own lockfile is a separate project, checked on its own.
+    return sorted({f"{pre}node_modules"} | {f"{pre}{k}/node_modules" for k in inside_keys if f"{pre}{k}" not in own_locks})
+
+
+def links_outside(nm: Path, donor: Path) -> bool:
+    """True if a top-level (or @scope) entry is an absolute symlink into the donor checkout, which a clone would keep
+    pointing at the donor's sources."""
+    droot = str(donor.resolve())
+    try:
+        entries = [e for e in os.scandir(nm)]
+        entries += [s for e in entries if e.name.startswith("@") and e.is_dir(follow_symlinks=False) for s in os.scandir(e.path)]
+        for e in entries:
+            if e.is_symlink():
+                t = os.readlink(e.path)
+                if os.path.isabs(t) and (t == droot or t.startswith(droot + "/") or os.path.realpath(t).startswith(droot + "/")):
+                    return True
+    except OSError:
+        return True
+    return False
 
 
 def npm_quiet(nm: Path, hidden: Path) -> tuple | None:
@@ -397,7 +421,18 @@ def clone_npm(new: Path, rels: list[Path], files: list[str], pool) -> list[str]:
     cloned, groups = [], list(npm_groups(files))
     contains = lambda ld, r: ld == "" or r == ld or r.startswith(ld + "/")
     # Only the innermost lockfile project around each install dir; other lockfiles aren't touched by it.
-    wanted = {max((g[1] for g in groups if contains(g[1], "" if str(r) == "." else str(r))), key=len, default=None) for r in rels}
+    pkg_dirs = {_dir(f) for f in files if f.rsplit("/", 1)[-1] == "package.json" and "node_modules/" not in f}
+    wanted = set()
+    for r in rels:
+        rs = "" if str(r) == "." else str(r)
+        lock_dir = max((g[1] for g in groups if contains(g[1], rs)), key=len, default=None)
+        # The nearest package.json decides the project: a standalone one without a lockfile isn't the root's.
+        near = max((p for p in pkg_dirs if contains(p, rs)), key=len, default=None)
+        if lock_dir is not None and near is not None and near != lock_dir:
+            ws = workspace_targets(new / lock_dir if lock_dir else new, NPM_LOCKS[0], lock_dir, files) or []
+            if f"{near}/node_modules" not in ws:
+                continue
+        wanted.add(lock_dir)
     for lock, lock_dir, spec, _ in groups:
         if lock_dir not in wanted:
             continue
@@ -405,7 +440,7 @@ def clone_npm(new: Path, rels: list[Path], files: list[str], pool) -> list[str]:
         # Once the project's own node_modules exists, leave it to npm: later installs mustn't rescan donors.
         if os.path.lexists(base_new / "node_modules"):
             continue
-        targets = workspace_targets(base_new, Path(lock).name, lock_dir) or []
+        targets = workspace_targets(base_new, Path(lock).name, lock_dir, files) or []
         missing = [t for t in targets if not os.path.lexists(new / t)]
         if not missing:
             continue
@@ -416,8 +451,11 @@ def clone_npm(new: Path, rels: list[Path], files: list[str], pool) -> list[str]:
             if not same_bytes(d, new, [lock]) or sorted(npm_spec_of(d_files, lock)) != spec or not same_bytes(d, new, spec):
                 continue
             # An applied but uncommitted patch in the donor is invisible to git: compare the patches dirs on disk.
-            dp = disk_patches(base)
-            if dp is None or dp != disk_patches(base_new):
+            proj_dirs = [Path(t).parent for t in targets]  # the project and each workspace may keep patches/
+            dps = [disk_patches(d / pd) for pd in proj_dirs]
+            if None in dps or dps != [disk_patches(new / pd) for pd in proj_dirs]:
+                continue
+            if links_outside(base / "node_modules", d):
                 continue
             hidden = base / "node_modules" / ".package-lock.json"
             # The install must postdate every spec file (a pull without reinstall), match the lockfile and be finished.
@@ -496,7 +534,8 @@ def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path, foreig
             return False  # a script bound to another environment's interpreter
         # Editable installs and .pth entries must point at paths that exist in the new worktree (an uninitialised
         # submodule or an untracked build dir in the donor would leave imports broken while pip reports them installed).
-        if "site-packages" in f.parts:  # .pth, editable finders and meson/scikit-build loaders alike
+        # .pth, editable finders and meson/scikit-build loaders alike; direct_url.json only records where a wheel came from.
+        if "site-packages" in f.parts and f.name != "direct_url.json":
             for m in re.finditer(re.escape(new_b) + rb"/[^\s'\"\0]*", data):
                 p = m.group().decode(errors="replace")
                 if p.startswith(str(final) + "/") or p == str(final):
@@ -515,7 +554,18 @@ def donor_paths_ok(venv: Path, olds: set[str], new: Path, foreign: set[str]) -> 
     path under the donor root must exist (non-empty) in the new worktree, and none may point into another checkout."""
     real_venv = venv.resolve()
     roots = sorted(olds, key=len, reverse=True)
+    under = lambda path: any(path == o or path.startswith(o + "/") for o in olds)
     for sp in venv.glob("lib/python*/site-packages"):
+        # A non-editable install of a local dir (pip install ./libs/x) copied the donor's sources into site-packages;
+        # the new branch may have changed them.
+        for du in sp.glob("*.dist-info/direct_url.json"):
+            try:
+                info = json.loads(du.read_text())
+            except (OSError, ValueError):
+                return False
+            url = info.get("url", "")
+            if url.startswith("file://") and "dir_info" in info and not info["dir_info"].get("editable") and under(url[7:]):
+                return False
         for f in [*sp.glob("*.pth"), *sp.glob("*.py"), *sp.glob("*.egg-link")]:
             try:
                 text = f.read_text(errors="replace") if f.stat().st_size < 1 << 20 else ""
@@ -537,6 +587,15 @@ def donor_paths_ok(venv: Path, olds: set[str], new: Path, foreign: set[str]) -> 
                         return False
                 elif not os.path.exists(mapped) and not os.path.exists(mapped + ".py"):
                     return False
+    for f in (venv / "bin").iterdir():
+        try:
+            first = f.open("rb").readline() if f.is_file() and not f.is_symlink() else b""
+        except OSError:
+            continue
+        if first.startswith(b"#!/") and b"python" in first and not first.startswith(b"#!/usr/bin/env "):
+            target = first[2:].split()[0].decode(errors="replace")
+            if not under(target) and not target.startswith(str(real_venv) + "/"):
+                return False  # bound to another environment's interpreter; the rewrite would reject it after copying
     return True
 
 
@@ -581,7 +640,7 @@ def clone_venv(new: Path, root: Path, rel: Path, files: list[str], pool) -> bool
 
         foreign = {str(x) for w in [root, *worktree_paths(root)] for x in (w, w.resolve())} - olds - {str(new)}
         if not donor_paths_ok(venv, olds, new, foreign):
-            log(f"skipped {vrel} from {d}: it references paths missing here or in another checkout")
+            log(f"skipped {vrel} from {d}: it holds a local install, paths missing here, or links into another checkout or interpreter")
             continue
 
         def finish(tmp: Path) -> bool:
@@ -607,7 +666,7 @@ def main() -> int:
     seen = {}
     for kind, d in plan:
         # `npm ci` deletes node_modules first, so cloning before it would only waste time.
-        if kind in ("npm-install", "npm-ci", "pip", "venv", "rm-deps"):
+        if kind in ("npm-install", "npm-ci", "pip", "pip-bare", "venv", "rm-deps"):
             wt = worktree_of(d)
             if wt:
                 seen.setdefault(wt, []).append((kind, d))
@@ -616,6 +675,9 @@ def main() -> int:
         pool = lambda: cache or cache.extend(donors(root, new)) or cache
         files = tracked(new)
         kinds = {k for k, _ in acts}
+        if "activate" in {k for k, _ in plan}:  # `source .venv/bin/activate && pip install`: pip uses the venv
+            acts = [("pip" if k == "pip-bare" else k, d) for k, d in acts]
+            kinds = {k for k, _ in acts}
         if "npm-install" in kinds and not kinds & {"npm-ci", "rm-deps"}:
             clone_npm(new, [d.resolve().relative_to(new) for k, d in acts if k == "npm-install"], files, pool)
         if "pip" in kinds and not kinds & {"venv", "rm-deps"}:  # a command that creates the venv itself must get an empty slot
