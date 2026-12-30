@@ -17,6 +17,7 @@ while read -r d; do
   has_line "$busy" "$w" && { echo "SKIP worktree in use: $d"; continue; }
   rel=${d#"$w"/}
   git -C "$w" check-ignore -q "${rel%/}/" 2>/dev/null || { echo "SKIP not gitignored: $d"; continue; }
+  [ -z "$(find "$d" -maxdepth 3 -name .git -print -quit 2>/dev/null)" ] || { echo "SKIP holds a git checkout (pip -e src clone?): $d"; continue; }
   busy_now "$(repo_of "$w")" "$w" && { echo "SKIP in use (re-check): $d"; continue; }
   t=$(new_trash "$(repo_of "$w")") || { echo "SKIP unsafe trash location: $d"; continue; }
   if mv "$d" "$t/"; then bg_delete "$t"; ok=$((ok+1)); else rmdir "$t" 2>/dev/null; echo "SKIP move failed: $d (check $t)"; fi

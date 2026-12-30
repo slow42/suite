@@ -3,7 +3,7 @@
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 DISK=${DISK:-$( [ -d /System/Volumes/Data ] && echo /System/Volumes/Data || echo / )}  # macOS data volume, else root
-OUT=${1:-$(mktemp -d)}; mkdir -p "$OUT"; ROOT=${REPOS_ROOT:-$HOME/repos}; MINAGE=${MIN_AGE_DAYS:-7}
+OUT=${1:-$(mktemp -d)}; { mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd -P); } || { echo "cannot use output dir $OUT"; exit 1; }; ROOT=${REPOS_ROOT:-$HOME/repos}; MINAGE=${MIN_AGE_DAYS:-7}
 df -h "$DISK" | tail -1 | awk '{print "free: "$4" ("$5" used)"}'
 
 # Docker: stopped compose projects and volumes.
