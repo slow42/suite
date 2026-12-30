@@ -79,7 +79,8 @@ bg_delete() {
   local x; mkdir -p "$(dirname "$TRASH_LOG")" 2>/dev/null
   for x in "$@"; do
     [ -n "$x" ] || continue
-    nohup sh -c 'e=$(rm -rf -- "$1" 2>&1) || { [ -L "$2" ] || printf "%s\n" "$e" >> "$2"; }' _ "$x" "$TRASH_LOG" >/dev/null 2>&1 &
+    # Own process group (set -m), so killing a timed-out apply run's group leaves the delete running.
+    ( set -m; nohup sh -c 'e=$(rm -rf -- "$1" 2>&1) || { [ -L "$2" ] || printf "%s\n" "$e" >> "$2"; }' _ "$x" "$TRASH_LOG" >/dev/null 2>&1 & )
   done
   return 0
 }

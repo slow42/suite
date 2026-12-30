@@ -15,10 +15,18 @@ if [ $ds = 0 ]; then
     || { echo "writing stopped stacks failed" >&2; exit 1; }
   docker system df --format json > "$OUT/dockerdf.json"; docker system df
   echo "stopped stacks: $(wc -l < "$OUT/stopped.tsv")"
+  # stack_vols <project>: volumes carrying its label or mounted by its containers (anonymous ones have no project label).
+  stack_vols() {
+    local labelled ids mounted=""
+    labelled=$(docker volume ls --filter "label=com.docker.compose.project=$1" --format '{{.Name}}') || return 1
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project=$1") || return 1
+    [ -z "$ids" ] || mounted=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' $ids) || return 1
+    printf '%s\n%s\n' "$labelled" "$mounted" | sed '/^$/d' | sort -u
+  }
   # One row per stopped stack volume (project, status, volume or - for none or ? if unlisted, size).
   dfv=$(docker system df -v --format json 2>/dev/null) || dfv=""
   while IFS=$'\t' read -r name status _; do
-    if ! vols=$(docker volume ls --filter "label=com.docker.compose.project=$name" --format '{{.Name}}'); then
+    if ! vols=$(stack_vols "$name"); then
       printf '%s\t%s\t?\t?\n' "$name" "$status"
     elif [ -z "$vols" ]; then printf '%s\t%s\t-\t0B\n' "$name" "$status"
     else while IFS= read -r v; do
@@ -28,20 +36,25 @@ if [ $ds = 0 ]; then
   done < "$OUT/stopped.tsv" > "$OUT/stack_volumes.tsv"
   awk -F'\t' '{printf "  %s  %s  volume %s %s\n", $1, $2, $3, $4}' "$OUT/stack_volumes.tsv"
   # Orphaned named volumes, minus any belonging to a listed stack: those are only deleted by that stack's own answer.
-  # unused_volumes.tsv is (name, compose project or -, size); the .txt of bare names is what prune-docker.sh reads.
-  { docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Label "com.docker.compose.project"}}' \
-    | awk -F'\t' 'FILENAME!="-"{stack[$1]=1; next} !($2 in stack){print $1"\t"($2==""?"-":$2)}' "$OUT/stacks.tsv" - \
-    | while IFS=$'\t' read -r v proj; do
+  # Rows are (name, compose project or -, size); the .txt of bare names is what prune-docker.sh reads. Anonymous volumes
+  # go to their own list: nothing says which removed stack's data they hold, so the bulk option never includes them.
+  : > "$OUT/unused_volumes.tsv"; : > "$OUT/anon_volumes.tsv"
+  { docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Label "com.docker.compose.project"}}\t{{.Labels}}' \
+    | awk -F'\t' 'FILENAME!="-"{stack[$1]=1; next} !($2 in stack){
+        anon = $3 ~ /(^|,)com\.docker\.volume\.anonymous=/ || (length($1)==64 && $1 !~ /[^0-9a-f]/)
+        print $1"\t"($2==""?"-":$2)"\t"(anon?"anon":"unused")}' "$OUT/stacks.tsv" - \
+    | while IFS=$'\t' read -r v proj list; do
         size=$(printf '%s\n' "$dfv" | jq -r --arg v "$v" '.Volumes[] | select(.Name==$v) | .Size' 2>/dev/null)
-        printf '%s\t%s\t%s\n' "$v" "$proj" "${size:-?}"
-      done > "$OUT/unused_volumes.tsv" && cut -f1 "$OUT/unused_volumes.tsv" > "$OUT/unused_volumes.txt"; } \
-    || { : > "$OUT/unused_volumes.tsv"; : > "$OUT/unused_volumes.txt"; echo "listing unused volumes failed; offering none"; }
+        printf '%s\t%s\t%s\n' "$v" "$proj" "${size:-?}" >> "$OUT/${list}_volumes.tsv"
+      done && cut -f1 "$OUT/unused_volumes.tsv" > "$OUT/unused_volumes.txt"; } \
+    || { : > "$OUT/unused_volumes.tsv"; : > "$OUT/anon_volumes.tsv"; : > "$OUT/unused_volumes.txt"; echo "listing unused volumes failed; offering none"; }
   echo "unused volumes (already orphaned): $(wc -l < "$OUT/unused_volumes.txt") -> $OUT/unused_volumes.tsv"
   awk -F'\t' '{printf "  %s  project %s  %s\n", $1, $2, $3}' "$OUT/unused_volumes.tsv"
+  echo "anonymous orphaned volumes (separate opt-in): $(wc -l < "$OUT/anon_volumes.tsv") -> $OUT/anon_volumes.tsv"
 else
   echo "docker not running or unreachable; skipping"
   rm -f "$OUT/dockerdf.json"
-  : > "$OUT/stopped.tsv"; : > "$OUT/stack_volumes.tsv"; : > "$OUT/unused_volumes.txt"; : > "$OUT/unused_volumes.tsv"
+  : > "$OUT/stopped.tsv"; : > "$OUT/stack_volumes.tsv"; : > "$OUT/unused_volumes.txt"; : > "$OUT/unused_volumes.tsv"; : > "$OUT/anon_volumes.tsv"
 fi
 
 : > "$OUT/omitted.txt"
@@ -75,14 +88,24 @@ sort -u -o "$OUT/inuse.txt" "$OUT/inuse.txt" || { echo "writing in-use list fail
 # PR states and head shas per repo in parallel; fork PRs count only when OPEN. OPEN beats MERGED beats CLOSED for reused branch names.
 # openprs.tsv holds every open PR (repo, head branch, head sha) plus a `repo<TAB><TAB>` row when that repo's list is complete.
 PRDIR=$(mktemp -d) || exit 1; trap 'rm -rf "$PRDIR"' EXIT
+: > "$OUT/gh_errors.txt"
+# gh_failed <repo> <stderr file>: note the first line for the summary; affected candidates end up KEEP ERR.
+gh_failed() {
+  local msg; msg=$(sed -n '/./{p;q;}' "$2" 2>/dev/null | tr -d '\000-\037\177')
+  printf '%s\t%s\n' "$1" "${msg:-gh exited non-zero without a message}" >> "$OUT/gh_errors.txt"
+}
 i=0
 while IFS= read -r r; do
   i=$((i+1))
   ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,headRefOid,state,isCrossRepository \
-      -q '.[] | select((.isCrossRepository|not) or .state=="OPEN") | "'"$r"'\t\(.headRefName)\t\(.state)\t\(.headRefOid)"' 2>/dev/null > "$PRDIR/all.$i" ) &
-  ( open=$(cd "$r" && gh pr list --state open --limit 10000 --json headRefName,headRefOid -q '.[] | [.headRefName, .headRefOid] | @tsv' 2>/dev/null) \
-      && [ "$(printf '%s\n' "$open" | grep -c .)" -lt 10000 ] \
-      && { { [ -z "$open" ] || printf '%s\n' "$open" | awk -v r="$r" '{print r"\t"$0}'; } && printf '%s\t\t\n' "$r"; } > "$PRDIR/open.$i" ) &
+      -q '.[] | select((.isCrossRepository|not) or .state=="OPEN") | "'"$r"'\t\(.headRefName)\t\(.state)\t\(.headRefOid)"' 2> "$PRDIR/err.all.$i" > "$PRDIR/all.$i" || gh_failed "$r" "$PRDIR/err.all.$i" ) &
+  ( if ! open=$(cd "$r" && gh pr list --state open --limit 10000 --json headRefName,headRefOid -q '.[] | [.headRefName, .headRefOid] | @tsv' 2> "$PRDIR/err.open.$i"); then
+      gh_failed "$r" "$PRDIR/err.open.$i"
+    elif [ "$(printf '%s\n' "$open" | grep -c .)" -ge 10000 ]; then
+      printf '%s\topen PR list truncated at 10000\n' "$r" >> "$OUT/gh_errors.txt"
+    else
+      { { [ -z "$open" ] || printf '%s\n' "$open" | awk -v r="$r" '{print r"\t"$0}'; } && printf '%s\t\t\n' "$r"; } > "$PRDIR/open.$i"
+    fi ) &
 done < "$OUT/repos.txt"; wait
 cat "$PRDIR"/all.* > "$OUT/prs.tsv" 2>/dev/null
 : > "$OUT/openprs.tsv" || exit 1   # a partial copy could keep a repo's complete marker but lose its PRs
@@ -145,6 +168,7 @@ awk -F'\t' -v OFS='\t' '
 
 # Classify. A: PR merged/closed with HEAD in it, or no PR and HEAD already on another branch (finished subagent work) and the worktree is a day old;
 # no tracked edits either way. B: no PR, no tracked edits, older than MINAGE and the worktree a day old. KEEP otherwise.
+# verify() later moves noPR candidates already on a base branch to U (unstarted).
 # In use (process cwd inside, lock, any stack or container), failed git status (-1), or unreachable detached HEAD (-1) always KEEP. Trailing * = has untracked files that removal deletes.
 awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
   FILENAME==ARGV[1] {if (!($1 in pr) || $2=="OPEN" || ($2=="MERGED" && pr[$1]=="CLOSED")) pr[$1]=$2; next}
@@ -207,7 +231,9 @@ verify() {
   fi
   if [[ $t != KEEP && ( $t == B* || $s == on:* ) ]]; then
     prs=$(cd "$r" && gh pr list --head "$b" --state all --json state,isCrossRepository,headRefOid \
-      -q '.[] | select(.state=="OPEN" or (.isCrossRepository|not)) | [.state, .headRefOid] | @tsv' 2>/dev/null) || prs=ERR
+      -q '.[] | select(.state=="OPEN" or (.isCrossRepository|not)) | [.state, .headRefOid] | @tsv' 2> "$OUT/gh_err.$$") \
+      || { gh_failed "$r" "$OUT/gh_err.$$"; prs=ERR; }
+    rm -f "$OUT/gh_err.$$"
     st=""
     while IFS=$'\t' read -r state oid; do
       case $state in
@@ -220,12 +246,12 @@ verify() {
     case $st in MERGED|CLOSED) t=A${t#[AB]}; s=$st;; '') ;; *) t=KEEP; s=$st;; esac
   fi
   # noPR here means tier B, e.g. a checkout of a base branch itself.
-  [[ $t != KEEP && ( $s == on:* || $s == noPR ) ]] && on_base "$r" "$p" && { t=A${t#[AB]}; s=unstarted; }
+  [[ $t != KEEP && ( $s == on:* || $s == noPR ) ]] && on_base "$r" "$p" && { t=U${t#[AB]}; s=unstarted; }
   [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0
   f[0]=$t; f[1]=$s; f[9]=$sz
   (IFS=$'\t'; echo "${f[*]}")
 }
-export OUT; export -f verify open_pr covers base_branches on_base has_line
+export OUT; export -f verify open_pr covers base_branches on_base has_line gh_failed
 tr '\n' '\0' < "$OUT/classified.tsv" | xargs -0 -n1 -P 16 bash -c 'verify "$1"' _ \
   | sort -t$'\t' -k1,1 -k10,10nr > "$OUT/worktrees.tsv"
 echo "cols: tier pr repo path branch age_d tracked_dirty untracked local_only_commits MB(candidates only) locked on_ref born_d"
@@ -244,5 +270,6 @@ deps_one() {
 export -f deps_one deps_expr
 cut -f4 "$OUT/worktrees.tsv" | grep -vxFf "$OUT/inuse.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'deps_one "$1"' _ > "$OUT/deps.tsv"
 awk -F'\t' '{s+=$3} END{printf "deps in idle worktrees: %d dirs %.1f GB -> %s/deps.tsv (worktree, dir, MB)\n", NR, s/1024, "'"$OUT"'"}' "$OUT/deps.tsv"
+[ -s "$OUT/gh_errors.txt" ] && { echo "PR lookup failed (affected candidates are KEEP ERR):"; awk -F'\t' '!seen[$1]++{print "  "$1": "$2}' "$OUT/gh_errors.txt"; }
 [ -s "$OUT/omitted.txt" ] && { echo "not offered (only direct children of a main checkout's .claude/worktrees are prunable):"; sort -u "$OUT/omitted.txt" | sed 's/^/  /'; }
 echo "out: $OUT"

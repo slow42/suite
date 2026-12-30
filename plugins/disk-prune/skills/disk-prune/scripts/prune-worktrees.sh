@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Remove worktrees listed (one absolute path per line) on stdin, keeping their branches.
 # Each dir is renamed into a fresh trash dir in <repo>/.claude/worktrees (gitignored, instant, same volume), only its own
-# metadata entry is removed, then exactly those trash dirs are deleted in a detached job so the call returns at once.
+# metadata entry is removed, then exactly that trash dir is deleted in a detached job, so a killed run leaves no backlog.
 # Refuses worktrees in use (inuse.sh, which must succeed), mid-bisect/rebase/merge, with tracked edits or with initialized submodules;
 # --untracked-ok allows untracked files.
 set -uo pipefail
@@ -11,7 +11,7 @@ paths=$(cat); [ -n "$paths" ] || { echo "nothing to remove"; exit 0; }
 repos=$(printf '%s\n' "$paths" | while read -r p; do if [ -d "$p" ]; then repo_of "$p" || :; fi; done | sort -u) \
   || { echo "ABORT: listing repos failed"; exit 1; }
 busy=$(printf '%s\n' "$repos" | tr '\n' '\0' | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
-trashes=(); ok=0
+ok=0
 while read -r p; do
   [ -d "$p" ] || { echo "SKIP missing: $p"; continue; }
   [ "$(worktree_of "$p")" = "$p" ] || { echo "SKIP not a registered .claude worktree root: $p"; continue; }
@@ -29,9 +29,8 @@ while read -r p; do
   t=$(new_trash "$r") || { echo "SKIP unsafe trash location: $p"; continue; }
   mv "$p" "$t/" || { rmdir "$t" 2>/dev/null; echo "SKIP move failed: $p (check $t)"; continue; }
   # With the dir gone, `worktree remove` drops just this entry, unlike `prune`, which also drops other missing ones.
-  if git -C "$r" worktree remove "$p"; then trashes+=("$t"); ok=$((ok+1))
+  if git -C "$r" worktree remove "$p"; then bg_delete "$t"; ok=$((ok+1))
   elif mv "$t/$(basename "$p")" "$p"; then rmdir "$t" 2>/dev/null; echo "SKIP metadata removal failed, restored: $p"
   else : > "$t/.keep"; echo "SKIP metadata removal and restore failed, NOT deleted, worktree is now at: $t/$(basename "$p")"; fi
 done < <(printf '%s\n' "$paths")   # not a here-string, which needs temp space
 echo "removed: $ok (space frees as background delete runs)"
-bg_delete "${trashes[@]:-}"
