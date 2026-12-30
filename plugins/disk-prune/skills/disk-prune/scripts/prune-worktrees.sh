@@ -2,8 +2,9 @@
 # Remove worktrees listed (one absolute path per line) on stdin, keeping their branches.
 # Each dir is renamed into <repo>/.claude/worktrees/.trash (gitignored, instant, same volume), worktree metadata pruned,
 # then the trash is deleted in a detached background job so the call returns at once.
-# Refuses locked worktrees and ones with tracked edits; --untracked-ok also allows untracked files.
+# Refuses worktrees in use (inuse.sh) and ones with tracked edits; --untracked-ok also allows untracked files.
 set -uo pipefail
+busy=$(lsof -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
 UNTR_OK=0; [ "${1:-}" = "--untracked-ok" ] && UNTR_OK=1
 repos=(); ok=0
 while read -r p; do
@@ -13,6 +14,7 @@ while read -r p; do
   grep -qxF "worktree $p" <<< "$wl" || { echo "SKIP not a registered worktree: $p"; continue; }
   if awk -v p="$p" '$0=="worktree "p{f=1;next} /^worktree /{f=0} f&&/^locked/{x=1} END{exit !x}' <<< "$wl"; then
     echo "SKIP locked: $p"; continue; fi
+  if grep -qE "^$(printf '%s' "$p" | sed 's/[][\.*^$+?(){}|/]/\\&/g')(/|$)" <<< "$busy"; then echo "SKIP process inside: $p"; continue; fi
   st=$(git -C "$p" status --porcelain 2>/dev/null) || { echo "SKIP status failed: $p"; continue; }
   if ! git -C "$p" symbolic-ref -q HEAD >/dev/null && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1)" ]; then
     echo "SKIP detached HEAD not on any ref: $p"; continue; fi
