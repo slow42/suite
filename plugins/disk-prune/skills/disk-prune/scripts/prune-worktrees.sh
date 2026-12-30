@@ -2,7 +2,7 @@
 # Remove worktrees listed (one absolute path per line) on stdin, keeping their branches.
 # Each dir is renamed into a fresh trash dir in <repo>/.claude/worktrees (gitignored, instant, same volume), only its own
 # metadata entry is removed, then exactly those trash dirs are deleted in a detached job so the call returns at once.
-# Refuses worktrees in use (inuse.sh, which must succeed), with tracked edits or with initialized submodules;
+# Refuses worktrees in use (inuse.sh, which must succeed), mid-bisect/rebase/merge, with tracked edits or with initialized submodules;
 # --untracked-ok allows untracked files.
 set -uo pipefail
 here=$(dirname "$0"); . "$here/lib.sh"
@@ -17,6 +17,7 @@ while read -r p; do
   [ "$(worktree_of "$p")" = "$p" ] || { echo "SKIP not a registered .claude worktree root: $p"; continue; }
   r=$(repo_of "$p")
   has_line "$busy" "$p" && { echo "SKIP in use: $p"; continue; }
+  mid_operation "$p" && { echo "SKIP bisect, rebase, merge or cherry-pick in progress: $p"; continue; }
   st=$(git -C "$p" status --porcelain --untracked-files=normal 2>/dev/null) || { echo "SKIP status failed: $p"; continue; }
   if ! git -C "$p" symbolic-ref -q HEAD >/dev/null && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1 refs/heads refs/remotes refs/tags)" ]; then
     echo "SKIP detached HEAD not on any ref: $p"; continue; fi

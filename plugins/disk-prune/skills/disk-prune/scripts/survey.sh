@@ -99,6 +99,8 @@ stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branc
   st=$(git -C "$p" status --porcelain --untracked-files=normal 2>/dev/null) || { printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\t-\t0\n' "$r" "$p" "$b" "$l"; return; }
   if [ "$b" = - ] && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1 refs/heads refs/remotes refs/tags 2>/dev/null)" ]; then
     printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\t-\t0\n' "$r" "$p" "$b" "$l"; return; fi
+  if mid_operation "$p"; then
+    printf '%s\t%s\t%s\t%s\t-1\t0\t?\t0\t%s\tmid-operation\t0\n' "$r" "$p" "$b" "$age" "$l"; return; fi
   if [ "$nest" = yes ]; then   # apply refuses a worktree that contains another
     printf '%s\t%s\t%s\t%s\t-1\t0\t?\t0\t%s\tnested-worktree\t0\n' "$r" "$p" "$b" "$age" "$l"; return; fi
   if has_submodules "$p"; then
@@ -117,7 +119,7 @@ stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branc
   if [ "$born" -gt 0 ]; then born=$(( ($(date +%s) - born) / 86400 )); else born=0; fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$r" "$p" "$b" "$age" "$dirty" "$untr" "$local_only" "$sz" "$l" "${on:--}" "$born"
 }
-export -f stat_one has_submodules
+export -f stat_one has_submodules mid_operation
 while read -r r; do
   # Rows are direct children of <repo>/.claude/worktrees only; other .claude worktrees are noted, not offered.
   git -C "$r" worktree list --porcelain | awk -v r="$r" -v om="$OUT/omitted.txt" '
@@ -176,16 +178,16 @@ on_base() {
   return 1
 }
 
-# open_pr <repo> <worktree> <branch> <on_ref>: 0 an open PR covers it (by any branch name it goes by, or head sha),
-# 1 none, 2 cannot tell. Covers pushes such as HEAD:other-name. Base branches are never inferred as its name, or one
-# open release PR from `develop` would cover everything reachable from develop.
+# open_pr <repo> <worktree> <branch>: 0 an open PR covers it (by its branch, upstream, a ref at HEAD, or head sha),
+# 1 none, 2 cannot tell. Covers pushes such as HEAD:other-name. Refs merely containing HEAD never name it, or every PR
+# branch cut from main would cover the worktrees behind it; base branches are never inferred as its name either.
 open_pr() {
-  local r=$1 p=$2 b=$3 on=$4 head up refs names bases
+  local r=$1 p=$2 b=$3 head up refs names bases
   bases=$(base_branches "$r") || return 2
   head=$(git -C "$p" rev-parse HEAD 2>/dev/null) || return 2
   up=$(git -C "$r" config "branch.$b.merge" 2>/dev/null)
   refs=$(git -C "$p" for-each-ref --points-at HEAD --format='%(refname)' refs/heads refs/remotes 2>/dev/null) || return 2
-  names=$(printf '%s\n' "${up#refs/heads/}" "$on" "${on#*/}"; printf '%s\n' "$refs" | sed -e 's#^refs/heads/##' -e 's#^refs/remotes/[^/]*/##')
+  names=$(printf '%s\n' "${up#refs/heads/}"; printf '%s\n' "$refs" | sed -e 's#^refs/heads/##' -e 's#^refs/remotes/[^/]*/##')
   NAMES=$names BASES=$bases B=$b awk -F'\t' -v r="$r" -v h="$head" '
     BEGIN{n=split(ENVIRON["BASES"],a,"\n"); for(i=1;i<=n;i++) base[a[i]]=1
       n=split(ENVIRON["NAMES"],a,"\n"); for(i=1;i<=n;i++) if (a[i]!="" && a[i]!="-" && a[i]!="HEAD" && !(a[i] in base)) want[a[i]]=1
@@ -200,7 +202,7 @@ verify() {
   IFS=$'\t' read -r t s r p b rest < <(printf '%s\n' "$1")
   IFS=$'\t' read -ra f < <(printf '%s\n' "$1")
   if [ "$t" != KEEP ]; then
-    open_pr "$r" "$p" "$b" "${f[11]}"
+    open_pr "$r" "$p" "$b"
     case $? in 0) t=KEEP; s=OPEN ;; 1) ;; *) t=KEEP; s=ERR ;; esac
   fi
   if [[ $t != KEEP && ( $t == B* || $s == on:* ) ]]; then
@@ -217,7 +219,8 @@ verify() {
     done < <(printf '%s\n' "$prs")
     case $st in MERGED|CLOSED) t=A${t#[AB]}; s=$st;; '') ;; *) t=KEEP; s=$st;; esac
   fi
-  [[ $t != KEEP && $s == on:* ]] && on_base "$r" "$p" && s=unstarted
+  # noPR here means tier B, e.g. a checkout of a base branch itself.
+  [[ $t != KEEP && ( $s == on:* || $s == noPR ) ]] && on_base "$r" "$p" && { t=A${t#[AB]}; s=unstarted; }
   [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0
   f[0]=$t; f[1]=$s; f[9]=$sz
   (IFS=$'\t'; echo "${f[*]}")
@@ -231,14 +234,14 @@ awk -F'\t' '{n[$1]++; s[$1]+=$10} END{for (t in n) printf "tier %-5s %4d worktre
 # Regenerable dirs (gitignored deps and caches) in every worktree not in use, removal candidates included.
 deps_one() {
   p=$1; [ -n "$p" ] || return 0
-  find "$p" -maxdepth 4 \( -name .git -o -name .claude \) -prune -o -type d \( -name node_modules -o -name .venv -o -name venv -o -name .mypy_cache \
-      -o -name .pytest_cache -o -name .ruff_cache -o -name .next -o -name .turbo \) -prune -print 2>/dev/null \
+  deps_expr
+  find "$p" -mindepth 1 -maxdepth 4 \( -name .git -o -name .claude \) -prune -o -type d \( "${DEPS_EXPR[@]}" \) -prune -print 2>/dev/null \
     | while read -r d; do
         [ -L "$d" ] && continue; git -C "$p" check-ignore -q "${d#"$p"/}/" 2>/dev/null || continue
         printf '%s\t%s\t%s\n' "$p" "$d" "$(du -sm "$d" 2>/dev/null | cut -f1)"
       done
 }
-export -f deps_one
+export -f deps_one deps_expr
 cut -f4 "$OUT/worktrees.tsv" | grep -vxFf "$OUT/inuse.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'deps_one "$1"' _ > "$OUT/deps.tsv"
 awk -F'\t' '{s+=$3} END{printf "deps in idle worktrees: %d dirs %.1f GB -> %s/deps.tsv (worktree, dir, MB)\n", NR, s/1024, "'"$OUT"'"}' "$OUT/deps.tsv"
 [ -s "$OUT/omitted.txt" ] && { echo "not offered (only direct children of a main checkout's .claude/worktrees are prunable):"; sort -u "$OUT/omitted.txt" | sed 's/^/  /'; }

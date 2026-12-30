@@ -62,10 +62,12 @@ if [ $ds = 0 ]; then
   fi
 fi
 
+deps_expr
 printf '%s' "$roots" | {
   pids=()
   while IFS= read -r w; do
-    { out=$(find "$w" \( -name .git -o -name node_modules -o -name .venv -o -name '.*_cache' \) -prune \
+    # -mindepth 1: a worktree that is itself named like a deps dir must still be scanned.
+    { out=$(find "$w" -mindepth 1 \( -name .git -o "${DEPS_EXPR[@]}" \) -prune \
         -o -type f -mmin -"${RECENT_MIN:-360}" -print -quit 2>/dev/null) || out=unreadable   # a failed scan counts as in use
       [ -z "$out" ] || printf '%s\n' "$w"; } &
     pids+=($!)

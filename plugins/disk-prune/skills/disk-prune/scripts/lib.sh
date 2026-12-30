@@ -30,6 +30,26 @@ docker_state() {
   return 2
 }
 
+# Regenerable dirs: the survey offers them for stripping and the recent-edit check ignores them.
+export DEPS_NAMES='node_modules .venv venv .mypy_cache .pytest_cache .ruff_cache .next .turbo'
+# deps_expr: set DEPS_EXPR to find operands `-name a -o -name b ...` for them.
+deps_expr() {
+  local n; DEPS_EXPR=()
+  for n in $DEPS_NAMES; do DEPS_EXPR+=(-o -name "$n"); done
+  DEPS_EXPR=("${DEPS_EXPR[@]:1}")
+}
+
+# mid_operation <worktree>: a bisect, rebase, merge, cherry-pick or revert is in progress (its state dies with the
+# worktree), or it cannot tell.
+mid_operation() {
+  local gd f
+  gd=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  for f in BISECT_LOG rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer; do
+    [ -e "$gd/$f" ] && return 0
+  done
+  return 1
+}
+
 # has_submodules <worktree>: true when it has initialized submodules (their commits die with the worktree) or it cannot tell.
 has_submodules() {
   local gd idx path
