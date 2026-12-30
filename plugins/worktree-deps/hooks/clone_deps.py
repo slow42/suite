@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 INSTALL = re.compile(
@@ -25,7 +26,7 @@ PY_SPEC = re.compile(
     r"|(^|/)requirements/[^/]+\.(txt|in)$"
 )
 VENV_NAMES = (".venv", "venv")
-MARKER = ".worktree-deps-clone"
+STATE = "worktree-deps-clones"  # in the worktree's git dir, out of reach of tracked content
 
 
 def log(msg: str) -> None:
@@ -109,7 +110,7 @@ def npm_tree_current(lock_dir: Path, lock_name: str) -> bool:
     except (OSError, ValueError):
         return False
     for k, v in hidden.items():
-        if k not in lock or lock[k].get("version") != v.get("version"):
+        if k not in lock or any(lock[k].get(f) != v.get(f) for f in ("version", "resolved", "integrity", "link")):
             return False
     return all(k in hidden or v.get("optional") or v.get("peer") or k == "" for k, v in lock.items())
 
@@ -138,8 +139,6 @@ def clone_npm(new: Path, root: Path, files: list[str]) -> list[str]:
             if not npm_tree_current(d / lock_dir if lock_dir else d, Path(lock).name):
                 continue
             got = [t for t in missing if (d / t).is_dir() and clone(d / t, new / t, d, new)]
-            for t in got:
-                (new / t / MARKER).write_text(f"cloned from {d / t}\n")
             if got:
                 cloned += got
                 log(f"cloned {', '.join(got)} from {d}")
@@ -160,18 +159,22 @@ def rewrite_venv(venv: Path, old_venv: Path, new_venv: Path) -> bool:
     files = [venv / "pyvenv.cfg", *(venv / "bin").iterdir()]
     for sp in venv.glob("lib/python*/site-packages"):
         files += [*sp.glob("*.pth"), *sp.glob("*.py"), *sp.glob("*.egg-link"), *sp.glob("*.dist-info/direct_url.json")]
+    new_b, mask = str(new_venv.parent).encode(), b"\0WTDEPS\0"
     real = venv.resolve()
     for f in files:
         if f.is_symlink() or not f.is_file() or real not in f.resolve().parents:
             continue
         data = f.read_bytes()
-        if b"\0" in data[:1024] or not pat.search(data):
+        # The new worktree usually sits under the donor checkout, so mask the new path before matching the old one.
+        masked = data.replace(new_b, mask)
+        if b"\0" in data[:1024] or not pat.search(masked):
             continue
-        tmp = f.with_name(f".{f.name}.wtdeps")
-        tmp.write_bytes(pat.sub(str(new_venv.parent).encode(), data))
-        shutil.copymode(f, tmp)
+        fd, tmp = tempfile.mkstemp(dir=f.parent, prefix=".wtdeps-")
+        with os.fdopen(fd, "wb") as out:
+            out.write(pat.sub(new_b, masked).replace(mask, new_b))
+            os.fchmod(out.fileno(), f.stat().st_mode & 0o7777)
         os.replace(tmp, f)
-        if pat.search(f.read_bytes()):
+        if pat.search(f.read_bytes().replace(new_b, mask)):
             return False
     return True
 
@@ -202,6 +205,29 @@ def clone_venv(new: Path, root: Path, files: list[str]) -> bool:
     return False
 
 
+def state_file(new: Path) -> Path | None:
+    gd = git(["rev-parse", "--absolute-git-dir"], new)
+    return Path(gd.strip()) / STATE if gd else None
+
+
+def record_clones(new: Path, targets: list[str]) -> None:
+    sf = state_file(new)
+    if sf and targets:
+        old = sf.read_text().splitlines() if sf.is_file() and not sf.is_symlink() else []
+        fd, tmp = tempfile.mkstemp(dir=sf.parent, prefix=".wtdeps-")
+        with os.fdopen(fd, "w") as out:
+            out.write("\n".join(sorted(set(old) | set(targets))) + "\n")
+        os.replace(tmp, sf)
+
+
+def verified_clones(new: Path, files: list[str]) -> list[str]:
+    """Clones this hook made that still match the worktree's current lockfile: only these make `npm ci` pointless."""
+    sf = state_file(new)
+    made = set(sf.read_text().splitlines()) if sf and sf.is_file() and not sf.is_symlink() else set()
+    return [t for lock, lock_dir, _, targets in npm_groups(files) for t in targets
+            if t in made and (new / t).is_dir() and npm_tree_current(new / lock_dir if lock_dir else new, Path(lock).name)]
+
+
 def target_dirs(cmd: str, cwd: Path) -> list[Path]:
     dirs = [cwd]
     for m in CD.finditer(cmd):
@@ -228,10 +254,9 @@ def main() -> int:
         seen.add(wt[0])
         new, root = wt
         files = tracked(new)
-        clone_npm(new, root, files)
+        record_clones(new, clone_npm(new, root, files))
         clone_venv(new, root, files)
-        clones = [t for g in npm_groups(files) for t in g[3] if (new / t / MARKER).is_file()]
-        if NPM_CI.search(cmd) and ALLOW_CI not in cmd and clones:
+        if NPM_CI.search(cmd) and ALLOW_CI not in cmd and verified_clones(new, files):
             deny(f"node_modules in {new} is a copy-on-write clone of a checkout with an identical lockfile and a current "
                  f"install, so it is ready to use. `npm ci` would delete it and reinstall several GB. Run `npm install` "
                  f"for an incremental update, or prefix the command with {ALLOW_CI} to force a clean install.")
