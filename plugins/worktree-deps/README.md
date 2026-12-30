@@ -23,3 +23,5 @@ A marketplace worktree took 35–70 s and ~0.9 GB, against ~3 GB for a fresh ins
 
 - Only npm lockfiles are cloned (no pnpm or yarn).
 - `du` counts cloned blocks in full, so it overstates what deleting a worktree frees.
+- Venv freshness is judged by mtime: if a donor pulled a requirements bump without reinstalling and then installed something unrelated, the clone carries the old pins until you run `pip install -r …`.
+- Code generated into `node_modules` (e.g. `prisma generate`) and native modules come from the donor; rerun those steps if your branch changes them.

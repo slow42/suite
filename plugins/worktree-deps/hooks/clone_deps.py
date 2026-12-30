@@ -5,6 +5,7 @@ byte-identical and whose installed tree is current, so the install becomes an in
 Worktree creation and removal stay Claude Code's own. Every failure path exits 0 and lets the command run unchanged."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -25,6 +26,8 @@ VENV_NAMES = (".venv", "venv")
 DEP_DIRS = {"node_modules", ".venv", "venv"}
 STATE = "worktree-deps-clones"  # in the worktree's git dir, out of reach of tracked content
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+QUIET_CI_FLAGS = {"--no-audit", "--no-fund", "--silent", "--quiet", "-s", "-q", "--prefer-offline", "--no-progress"}
+NODE_VERSION_FILES = (".nvmrc", ".node-version")
 
 
 def log(msg: str) -> None:
@@ -53,8 +56,11 @@ def tracks_deps(files: list[str]) -> bool:
 # ---- command parsing -------------------------------------------------------------------------------------------------
 
 def steps(cmd: str, cwd: Path) -> list[tuple[str, Path, dict]] | None:
-    """Split a shell command into (kind, dir, env) steps, following `cd`. kind is npm-ci, npm-install, pip, venv,
-    cd or other. None when the command can't be tokenised, in which case the hook does nothing."""
+    """Split a shell command into (kind, dir, env) steps, following `cd`. kind is npm-ci, npm-ci-args, npm-install,
+    pip, venv, cd or other. None when the command can't be tokenised, in which case the hook does nothing."""
+    # Newlines separate commands (inside quotes the ';' stays literal text); redirections are not arguments.
+    cmd = cmd.replace("\\\n", " ").replace("\n", " ; ")
+    cmd = re.sub(r"\d*>&\d*-?|&>>?\s*[^\s;&|()]+|\d*(?:>>?|<)\s*[^\s;&|()]+", " ", cmd)
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()")
         lex.whitespace_split = True
@@ -87,7 +93,8 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path, dict]:
     if prog == "npm" and rest:
         sub = next((a for a in rest if not a.startswith("-")), "")
         if sub in ("ci", "clean-install"):
-            return "npm-ci", here, env
+            extra = [a for a in rest if a not in (sub,) and a not in QUIET_CI_FLAGS and not a.startswith("--loglevel")]
+            return ("npm-ci" if not extra else "npm-ci-args"), here, env
         if sub in ("install", "i", "add"):
             return "npm-install", here, env
     if prog in ("pip", "pip3") and "install" in rest:
@@ -150,7 +157,13 @@ def same_bytes(a: Path, b: Path, rels: list[str]) -> bool:
 
 
 def newest_mtime(base: Path, rels: list[str]) -> float:
-    return max((base / r).stat().st_mtime for r in rels)
+    """Newest mtime of the spec files, plus their patches/ and requirements/ dirs, where deleting a file (a removed
+    patch) bumps the dir. Other dirs change mtime for unrelated reasons, so they are left out."""
+    paths = {base / r for r in rels} | {(base / r).parent for r in rels if Path(r).parent.name in ("patches", "requirements")}
+    try:
+        return max(p.stat().st_mtime for p in paths)
+    except OSError:
+        return float("inf")  # a spec file missing on disk: treat the install as stale
 
 
 def inside(child: Path, parent: Path) -> bool:
@@ -162,18 +175,36 @@ def inside(child: Path, parent: Path) -> bool:
     return rp == pp or pp in rp.parents
 
 
+def cow_supported(src_dir: Path, dst_dir: Path) -> bool:
+    """Clone one small file first: cp -c silently falls back to a full copy where clonefile is unsupported."""
+    probe = next((p for p in src_dir.rglob("*") if p.is_file() and not p.is_symlink()), None) if src_dir.is_dir() else None
+    if probe is None:
+        return False
+    target = dst_dir / f".wtdeps-probe-{os.getpid()}"
+    try:
+        if sys.platform == "darwin":
+            libc = ctypes.CDLL(None, use_errno=True)
+            return libc.clonefile(str(probe).encode(), str(target).encode(), 0) == 0
+        return subprocess.run(["cp", "--reflink=always", str(probe), str(target)], capture_output=True).returncode == 0
+    except (OSError, AttributeError):
+        return False
+    finally:
+        if os.path.lexists(target):
+            os.unlink(target)
+
+
 def clone_into(src: Path, dst: Path, src_root: Path, dst_root: Path, finish=None) -> bool:
     """Clone src to a temp name beside dst, run finish(tmp) (False discards it), then rename into place, so dst is
     never partial. APFS clonefile (macOS) or reflink (Linux) only: blocks are shared until a file changes."""
     if os.path.lexists(dst) or src.is_symlink() or not inside(src, src_root) or not inside(dst, dst_root):
         return False
+    if not cow_supported(src, dst.parent):
+        return False
     stage = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".wtdeps-"))
     tmp = stage / dst.name
     try:
         if sys.platform == "darwin":
-            r = subprocess.run(["/bin/cp", "-c", "-R", str(src), str(tmp)], capture_output=True)
-            # cp -c silently falls back to copying on volumes without clone support: require the same device.
-            ok = r.returncode == 0 and os.stat(src).st_dev == os.stat(stage).st_dev
+            ok = subprocess.run(["/bin/cp", "-c", "-R", str(src), str(tmp)], capture_output=True).returncode == 0
         else:
             ok = subprocess.run(["cp", "-R", "--reflink=always", str(src), str(tmp)], capture_output=True).returncode == 0
         if ok and (finish is None or finish(tmp)) and not os.path.lexists(dst):
@@ -200,24 +231,38 @@ def npm_tree_current(lock_dir: Path, lock_name: str) -> bool:
     return all(k in hidden or v.get("optional") or v.get("peer") or k == "" for k, v in lock.items())
 
 
+def _dir(f: str) -> str:
+    return f.rsplit("/", 1)[0] if "/" in f else ""
+
+
 def npm_groups(files: list[str]):
     """Per npm lockfile: (lock path, lock dir, spec files that must match byte for byte, node_modules dirs it installs).
     Subtrees with their own lockfile belong to that lockfile's group only."""
-    locks = [f for f in files if Path(f).name in NPM_LOCKS]
-    lock_dirs = {str(Path(f).parent) if str(Path(f).parent) != "." else "" for f in locks}
+    names = ("package.json", ".npmrc", *NODE_VERSION_FILES, *NPM_LOCKS)
+    # Pre-filter with plain string ops: a monorepo index has tens of thousands of paths.
+    relevant = [f for f in files if "node_modules/" not in f and (f.rsplit("/", 1)[-1] in names or "/patches/" in "/" + f)]
+    locks = [f for f in relevant if f.rsplit("/", 1)[-1] in NPM_LOCKS]
+    lock_dirs = {_dir(f) for f in locks}
     for lock in locks:
-        lock_dir = str(Path(lock).parent) if str(Path(lock).parent) != "." else ""
+        lock_dir = _dir(lock)
         pre = f"{lock_dir}/" if lock_dir else ""
         nested = [f"{d}/" for d in lock_dirs if d != lock_dir and d.startswith(pre)]
-        spec = sorted(f for f in files if f.startswith(pre) and "node_modules/" not in f
-                      and not any(f.startswith(n) for n in nested)
-                      and (f == lock or Path(f).name in ("package.json", ".npmrc") or "/patches/" in f"/{f[len(pre):]}"))
-        targets = sorted({str(Path(f).parent / "node_modules") if str(Path(f).parent) != "." else "node_modules"
-                          for f in spec if Path(f).name == "package.json"})
+        spec = sorted(f for f in relevant if f.startswith(pre) and not any(f.startswith(n) for n in nested)
+                      and (f == lock or f.rsplit("/", 1)[-1] not in NPM_LOCKS))
+        # .nvmrc / .node-version in an ancestor directory also decide which Node the install was built for.
+        spec += sorted(f for f in relevant if f.rsplit("/", 1)[-1] in NODE_VERSION_FILES and f not in spec
+                       and (not _dir(f) or pre.startswith(_dir(f) + "/")))
+        spec.sort()
+        targets = sorted({f"{_dir(f)}/node_modules" if _dir(f) else "node_modules"
+                          for f in spec if f.rsplit("/", 1)[-1] == "package.json"})
         yield lock, lock_dir, spec, targets
 
 
-def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[str]:
+def npm_spec_of(files: list[str], lock: str) -> list[str]:
+    return next((g[2] for g in npm_groups(files) if g[0] == lock), [])
+
+
+def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[tuple[str, int]]:
     cloned = []
     for lock, lock_dir, spec, targets in npm_groups(files):
         missing = [t for t in targets if not os.path.lexists(new / t)]
@@ -225,7 +270,9 @@ def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[str]:
             continue
         for d, d_files in pool():
             base = d / lock_dir if lock_dir else d
-            if set(d_files) & set(spec) != set(spec) or not same_bytes(d, new, spec):
+            # Cheap lockfile check first; then the donor's own spec set must be exactly ours (an extra patch there
+            # means a differently patched install).
+            if not same_bytes(d, new, [lock]) or sorted(npm_spec_of(d_files, lock)) != spec or not same_bytes(d, new, spec):
                 continue
             hidden = base / "node_modules" / ".package-lock.json"
             # The install must postdate every spec file (a pull without reinstall, a removed patch) and match the lockfile.
@@ -234,9 +281,20 @@ def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[str]:
                     continue
             except OSError:
                 continue
-            got = [t for t in missing if (d / t).is_dir() and clone_into(d / t, new / t, d, new)]
+            try:
+                before = (hidden.read_bytes(), hidden.stat().st_mtime)
+            except OSError:
+                continue
+
+            def unchanged(tmp: Path, d=d, t_rel=None) -> bool:
+                # Recheck the donor after the copy: a concurrent install there would leave a mixed tree.
+                try:
+                    return (hidden.read_bytes(), hidden.stat().st_mtime) == before
+                except OSError:
+                    return False
+            got = [t for t in missing if (d / t).is_dir() and clone_into(d / t, new / t, d, new, finish=unchanged)]
             if got:
-                cloned += got
+                cloned += [(t, (new / t).stat().st_ino) for t in got]
                 log(f"cloned {', '.join(got)} from {d}")
             break
     return cloned
@@ -245,9 +303,18 @@ def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[str]:
 # ---- python ----------------------------------------------------------------------------------------------------------
 
 def venv_prefix(venv: Path) -> Path | None:
+    """The absolute path the venv was created at, from a literal VIRTUAL_ENV assignment in bin/activate."""
     act = venv / "bin" / "activate"
-    m = re.search(r"^\s*(?:export\s+)?VIRTUAL_ENV=['\"]?([^'\"\n]+)", act.read_text(errors="replace"), re.M) if act.is_file() else None
-    return Path(m.group(1)) if m else None
+    if not act.is_file():
+        return None
+    for m in re.finditer(r"^\s*(?:export\s+)?VIRTUAL_ENV=(.+)$", act.read_text(errors="replace"), re.M):
+        try:
+            parts = shlex.split(m.group(1))
+        except ValueError:
+            continue
+        if len(parts) == 1 and parts[0].startswith("/") and "$" not in parts[0] and "`" not in parts[0]:
+            return Path(parts[0])
+    return None
 
 
 def rewrite_venv(venv: Path, olds: set[str], final: Path) -> bool:
@@ -294,7 +361,8 @@ def clone_venv(new: Path, files: list[str], pool) -> bool:
                 or not same_bytes(d, new, spec):
             continue
         sites = list(venv.glob("lib/python*/site-packages"))
-        # Spec files edited after the last install mean the donor venv is stale.
+        # Spec files edited after the last install mean the venv is stale. (Pins can't be checked: monorepos keep
+        # requirement files for other images whose pins conflict with the dev venv.)
         if not sites or max(sp.stat().st_mtime for sp in sites) < newest_mtime(d, spec):
             continue
         olds = {str(d), str(d.resolve())}
@@ -317,17 +385,25 @@ def state_file(new: Path) -> Path | None:
     return Path(gd.strip()) / STATE if gd else None
 
 
-def recorded(new: Path) -> set[str]:
+def recorded(new: Path) -> dict[str, int]:
+    """Clones this hook made, as {target: inode}. A reinstall replaces the dir, so its inode no longer matches."""
     sf = state_file(new)
-    return set(sf.read_text().splitlines()) if sf and sf.is_file() and not sf.is_symlink() else set()
+    out = {}
+    if sf and sf.is_file() and not sf.is_symlink():
+        for line in sf.read_text().splitlines():
+            t, _, ino = line.partition("\t")
+            if ino.isdigit():
+                out[t] = int(ino)
+    return out
 
 
-def record_clones(new: Path, targets: list[str]) -> None:
+def record_clones(new: Path, made: list[tuple[str, int]]) -> None:
     sf = state_file(new)
-    if sf and targets:
+    if sf and made:
+        merged = {**recorded(new), **dict(made)}
         fd, tmp = tempfile.mkstemp(dir=sf.parent, prefix=".wtdeps-")
         with os.fdopen(fd, "w") as out:
-            out.write("\n".join(sorted(recorded(new) | set(targets))) + "\n")
+            out.write("".join(f"{t}\t{i}\n" for t, i in sorted(merged.items())))
         os.replace(tmp, sf)
 
 
@@ -336,7 +412,12 @@ def npm_ci_pointless(new: Path, d: Path) -> bool:
     rel = d.resolve().relative_to(new)
     lock = next((n for n in NPM_LOCKS if (d / n).is_file()), None)
     target = str(rel / "node_modules") if str(rel) != "." else "node_modules"
-    return bool(lock) and target in recorded(new) and (d / "node_modules").is_dir() and npm_tree_current(d, lock)
+    nm = d / "node_modules"
+    try:
+        same_dir = nm.is_dir() and not nm.is_symlink() and recorded(new).get(target) == nm.stat().st_ino
+    except OSError:
+        return False
+    return bool(lock) and same_dir and npm_tree_current(d, lock)
 
 
 def deny(reason: str) -> None:
@@ -371,9 +452,10 @@ def main() -> int:
         kind, d, env = next(s for s in plan if s[0] == "npm-ci")
         wt = worktree_of(d)
         if wt and env.get(ALLOW_CI) != "1" and npm_ci_pointless(wt[0], d):
-            deny(f"{d / 'node_modules'} is a copy-on-write clone of a checkout with an identical lockfile and a current "
+            deny(f"{d / 'node_modules'} is a copy-on-write clone of a checkout with identical package files and a current "
                  f"install, so it is ready to use. `npm ci` would delete it and reinstall several GB. Run `npm install` "
-                 f"for an incremental update, or run `{ALLOW_CI}=1 npm ci` to force a clean install.")
+                 f"for an incremental update. If the project generates code into node_modules (e.g. `prisma generate`) or "
+                 f"has native modules, rerun those steps. Run `{ALLOW_CI}=1 npm ci` to force a clean install.")
     return 0
 
 
