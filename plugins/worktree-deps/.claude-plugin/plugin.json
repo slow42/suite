@@ -1,0 +1,7 @@
+{
+  "name": "worktree-deps",
+  "description": "Claude Code worktrees get copy-on-write clones of node_modules and .venv from a checkout with identical lockfiles instead of multi-GB fresh installs",
+  "author": {
+    "name": "slow42"
+  }
+}

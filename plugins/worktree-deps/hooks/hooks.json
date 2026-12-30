@@ -1,0 +1,27 @@
+{
+  "description": "Create and remove Claude Code worktrees with copy-on-write dependency clones instead of fresh installs",
+  "hooks": {
+    "WorktreeCreate": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree_create.py\"",
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "WorktreeRemove": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree_remove.py\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
