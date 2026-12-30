@@ -7,7 +7,7 @@ suite-sync enables it automatically; to install by hand: `/plugin install worktr
 ## How it works
 
 - A `WorktreeCreate` hook replaces Claude Code's default creation with the same result: `.claude/worktrees/<name>`, branch `worktree-<name>`, base from `worktree.baseRef`, `.worktreeinclude` files copied.
-- It then clones `node_modules` (per lockfile dir, workspace packages included) and `.venv`/`venv` from the main checkout or the newest sibling worktree whose lockfiles, or for Python every requirements/pyproject/lock file, have identical git blobs. No match, no clone: the agent installs as before.
+- It then clones `node_modules` (per lockfile dir, workspace packages included) and `.venv`/`venv` from the main checkout or the newest registered sibling worktree without tracked edits whose dependency specs have identical git blobs: lockfile, every `package.json`, `.npmrc` and `patches/` under the lockfile dir for JS; every requirements/pyproject/lock file for Python. No match, no clone: the agent installs as before. Donors are your own checkouts, so a hand-patched `node_modules` in one of them would propagate; reinstall there if you suspect that.
 - Clones use APFS `clonefile` on macOS and `--reflink=always` on Linux and share disk blocks until a file changes; without copy-on-write support nothing is copied. Cloned venvs get the donor's absolute path rewritten in scripts, `.pth` files and editable-install finders. Clone failures never fail creation.
 - Since the hook made the worktree, a `WorktreeRemove` hook removes it: renamed into a temp trash dir and deleted in the background; the branch is deleted only when another ref already holds its tip.
 
