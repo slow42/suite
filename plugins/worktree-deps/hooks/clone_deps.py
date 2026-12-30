@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
@@ -147,7 +148,7 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
     if prog == "cd":
         p = Path(os.path.expanduser(rest[0])) if rest else Path.home()
         return "cd", (p if p.is_absolute() else here / p)
-    if prog in ("source", ".") and rest and Path(rest[0]).name == "activate":
+    if argv[0] in ("source", ".") and rest and Path(rest[0]).name == "activate":
         return "activate", here
     if prog == "rm" and any(Path(a).name in DEP_DIRS for a in rest):
         return "rm-deps", here  # the command clears deps itself: a clone would be deleted at once
@@ -169,6 +170,9 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
             return "npm-install", here
     # A bare pip/python resolves from PATH and only uses the project venv once one is activated.
     bare = "pip" if "/" in argv[0] else "pip-bare"
+    m = re.match(r"(.*?)/?\.?venv/bin/[^/]+$", argv[0])
+    if m and not os.path.isabs(argv[0]):
+        here = here / m.group(1) if m.group(1) else here  # backend/.venv/bin/pip installs into backend/.venv
     if re.fullmatch(r"pip3?(\.\d+)?", prog) and "install" in rest:
         return bare, here
     if prog == "virtualenv":
@@ -635,6 +639,7 @@ def clone_venv(new: Path, root: Path, rel: Path, files: list[str], pool) -> bool
         if prefix and str(prefix).endswith("/" + vrel):
             old_root = Path(str(prefix)[: -len(vrel) - 1])
             olds |= {str(old_root), str(old_root.resolve())}
+        olds |= {urllib.parse.quote(o) for o in olds}  # direct_url.json percent-encodes paths (feat+x -> feat%2Bx)
         dst = new / vrel
         before = site_snapshot(venv)
 
