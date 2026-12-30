@@ -8,12 +8,12 @@ suite-sync enables it automatically; to install by hand: `/plugin install worktr
 
 A `PreToolUse` hook on Bash splits the command into steps (following `cd` and subshells, skipping comments and redirections) and looks for project installs: `npm install`/`i`/`add`, `pip install`, `python -m pip install`, `uv sync`/`uv pip install`. Global, `--user`, `--target` and `--prefix` installs are ignored, and so is `npm ci`, which deletes `node_modules` before installing. When one targets a registered `.claude/worktrees/<name>` checkout that is missing its deps, the hook first clones them from the main checkout or a sibling worktree:
 
-- **npm**: per `package-lock.json` (nested projects with their own lockfile are separate groups), the donor must have exactly the same set of lockfile, `package.json`, `.npmrc`, `.nvmrc`/`.node-version` and `patches/` files, byte-identical, and its `node_modules/.package-lock.json` must be newer than those files and the project dir (a removed patch) and agree with the lockfile on version, resolved URL and integrity. Each workspace's `node_modules` is cloned.
+- **npm**: per `package-lock.json` (nested projects with their own lockfile are separate groups), the donor must have exactly the same set of lockfile, `package.json`, `.npmrc`, `.nvmrc`/`.node-version` and `<project>/patches/` files, byte-identical, and its `node_modules/.package-lock.json` must be newer than those files and agree with the lockfile on version, resolved URL and integrity. The project's and each lockfile workspace's `node_modules` are cloned, and only from a donor with no install in progress.
 - **Python**: the nearest `.venv`/`venv` at or above the install's directory. Every requirements/constraints/pyproject/lock/`.python-version` file must be byte-identical, the donor venv must be newer than those files, and its site-packages must not change during the copy. Absolute paths in scripts, `.pth` files and editable-install redirectors are rewritten to the new worktree; if any donor path or a python shebang outside the new venv remains, or an editable install points at a path missing from the new worktree, the clone is discarded. Commands that create the venv themselves (`uv venv`, `python -m venv`, `virtualenv`) get no clone.
 - Donors that commit anything under `node_modules`, `.venv` or `venv` (any case) are never used. Clones are staged under a temp name and renamed into place only when complete.
 - Clones use APFS `clonefile` (macOS) or `--reflink=always` (Linux) and share blocks until a file changes; without copy-on-write nothing is copied.
 
-The install command then runs as an incremental no-op. The hook never blocks a command; any error leaves the command to run unchanged. Submodules, bare repos and checkouts outside `.claude/worktrees/` are never touched.
+The install command then runs as an incremental no-op. The hook never blocks a command; any error (or a heredoc in the command) leaves the command to run unchanged. Submodules, bare repos and checkouts outside `.claude/worktrees/` are never touched.
 
 ## Measured
 
@@ -23,5 +23,6 @@ A marketplace worktree took 35–70 s and ~0.9 GB, against ~3 GB for a fresh ins
 
 - Only npm lockfiles are cloned (no pnpm or yarn).
 - `du` counts cloned blocks in full, so it overstates what deleting a worktree frees.
+- A donor that deleted its last patch without reinstalling still has the patched package, and a clone from it carries that until `npm install` reapplies patches.
 - Venv freshness is judged by mtime: if a donor pulled a requirements bump without reinstalling and then installed something unrelated, the clone carries the old pins until you run `pip install -r …`.
 - Code generated into `node_modules` (e.g. `prisma generate`) and native modules come from the donor; rerun those steps if your branch changes them.

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
@@ -26,7 +27,10 @@ DEP_DIRS = {"node_modules", ".venv", "venv"}
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 NODE_VERSION_FILES = (".nvmrc", ".node-version")
 NL = "\x01"  # stands in for an unquoted newline while tokenising
-NOT_PROJECT = {"-g", "--global", "--location=global", "--user", "--target", "-t", "--prefix", "--root", "--system"}
+NOT_PROJECT = {"-g", "--global", "--user", "--target", "-t", "--prefix", "--root", "--system"}
+WRAPPERS = {"time", "env", "command", "exec", "nice", "nohup", "if", "then", "else", "elif", "do", "while", "until", "!"}
+UV_VALUE_OPTS = {"--directory", "--project", "--python", "-p", "--config-file", "--cache-dir"}
+STALE_STAGE = 600  # seconds before a leftover .wtdeps-* stage (from a killed hook) is removed
 
 
 def log(msg: str) -> None:
@@ -75,6 +79,8 @@ def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
         if tok.startswith("#") and not cur:
             comment = True
             continue
+        if "<<" in tok and set(tok) <= set("<>&-"):
+            return None  # heredoc bodies aren't commands; don't guess
         if tok and set(tok) <= set("<>&") and ("<" in tok or ">" in tok):
             # Redirection: drop an fd number before it and the target after it (2>&1, &> log, > /dev/null).
             if cur and cur[-1].isdigit():
@@ -83,8 +89,9 @@ def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
             continue
         if tok == NL or (tok and set(tok) <= set(";&|()")):
             if cur:
-                kind, here = classify(cur, here)
-                out.append((kind, here))
+                kind, d = classify(cur, here)
+                out.append((kind, d))
+                here = d if kind == "cd" else here
             cur = []
             for ch in tok:  # shlex joins adjacent punctuation, e.g. ");" or "&&("
                 if ch == "(":
@@ -94,8 +101,9 @@ def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
         elif tok.startswith("#"):
             comment = True
             if cur:
-                kind, here = classify(cur, here)
-                out.append((kind, here))
+                kind, d = classify(cur, here)
+                out.append((kind, d))
+                here = d if kind == "cd" else here
             cur = []
         else:
             cur.append(tok)
@@ -103,7 +111,7 @@ def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
 
 
 def classify(argv: list[str], here: Path) -> tuple[str, Path]:
-    while argv and ENV_ASSIGN.match(argv[0]):
+    while argv and (ENV_ASSIGN.match(argv[0]) or argv[0] in WRAPPERS):
         argv = argv[1:]
     if not argv:
         return "other", here
@@ -111,26 +119,39 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
     if prog == "cd":
         p = Path(os.path.expanduser(rest[0])) if rest else Path.home()
         return "cd", (p if p.is_absolute() else here / p)
-    if NOT_PROJECT & {a.split("=", 1)[0] if a.startswith("--prefix") else a for a in rest}:
+    keys = {a.split("=", 1)[0] for a in rest}
+    if keys & NOT_PROJECT or "--location=global" in rest or ["--location", "global"] in [rest[i:i + 2] for i in range(len(rest))]:
         return "other", here  # global, user or elsewhere-targeted installs don't use the project's deps
-    if prog == "npm" and rest:
-        sub = next((a for a in rest if not a.startswith("-")), "")
+    if prog == "npm":
+        # The first word that isn't an option or an option's value (npm -w web install).
+        sub = next((a for i, a in enumerate(rest) if not a.startswith("-")
+                    and not (i and rest[i - 1] in ("-w", "--workspace", "-C", "--prefix"))), "")
         if sub in ("ci", "clean-install"):
             return "npm-ci", here
         if sub in ("install", "i", "add"):
             return "npm-install", here
-    if prog in ("pip", "pip3") and "install" in rest:
+    if re.fullmatch(r"pip3?(\.\d+)?", prog) and "install" in rest:
         return "pip", here
     if prog == "virtualenv":
         return "venv", here
-    if prog == "uv" and rest:
-        if rest[0] == "venv":
+    if prog == "uv":
+        args, i = [], 0
+        while i < len(rest):  # drop global options so `uv -q venv` and `uv --directory x sync` are recognised
+            if rest[i] in UV_VALUE_OPTS:
+                if rest[i] in ("--directory", "--project") and i + 1 < len(rest):
+                    here = here / os.path.expanduser(rest[i + 1])  # absolute values replace here
+                i += 2
+                continue
+            if not rest[i].startswith("-"):
+                args.append(rest[i])
+            i += 1
+        if args[:1] == ["venv"]:
             return "venv", here
-        if rest[0] in ("sync",) or rest[:2] == ["pip", "install"]:
+        if args[:1] == ["sync"] or args[:2] == ["pip", "install"]:
             return "pip", here
     if re.fullmatch(r"python3?(\.\d+)?", prog) and "-m" in rest:
         mod = rest[rest.index("-m") + 1:rest.index("-m") + 2]
-        if mod == ["venv"]:
+        if mod in (["venv"], ["virtualenv"]):
             return "venv", here
         if mod == ["pip"] and "install" in rest:
             return "pip", here
@@ -181,11 +202,9 @@ def same_bytes(a: Path, b: Path, rels: list[str]) -> bool:
         return False
 
 
-def newest_mtime(base: Path, rels: list[str], dirs: tuple[str, ...] = ()) -> float:
-    """Newest mtime of the spec files, their patches/ and requirements/ dirs and the given dirs: deleting a file (a
-    removed patch) bumps its dir, and git removing an emptied patches/ bumps that dir's parent."""
+def newest_mtime(base: Path, rels: list[str]) -> float:
+    """Newest mtime of the spec files and their patches/ and requirements/ dirs, where deleting a file bumps the dir."""
     paths = {base / r for r in rels} | {(base / r).parent for r in rels if Path(r).parent.name in ("patches", "requirements")}
-    paths |= {base / x if x else base for x in dirs}
     try:
         return max(p.stat().st_mtime for p in paths)
     except OSError:
@@ -203,7 +222,9 @@ def inside(child: Path, parent: Path) -> bool:
 
 def cow_supported(src_dir: Path, dst_dir: Path) -> bool:
     """Clone one small file first: cp -c silently falls back to a full copy where clonefile is unsupported."""
-    probe = next((p for p in src_dir.rglob("*") if p.is_file() and not p.is_symlink()), None) if src_dir.is_dir() else None
+    # Any regular file on the same volume will do; fall back to src_dir's siblings when it holds none.
+    pick = lambda it: next((p for p in it if p.is_file() and not p.is_symlink()), None)
+    probe = (pick(src_dir.rglob("*")) or pick(src_dir.parent.iterdir())) if src_dir.is_dir() else None
     if probe is None:
         return False
     try:
@@ -227,6 +248,12 @@ def clone_into(src: Path, dst: Path, src_root: Path, dst_root: Path, finish=None
     never partial. APFS clonefile (macOS) or reflink (Linux) only: blocks are shared until a file changes."""
     if os.path.lexists(dst) or src.is_symlink() or not inside(src, src_root) or not inside(dst, dst_root):
         return False
+    for old in dst.parent.glob(".wtdeps-*"):  # stages left by a hook that was killed mid-copy
+        try:
+            if old.is_dir() and not old.is_symlink() and time.time() - old.stat().st_mtime > STALE_STAGE:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
     if not cow_supported(src, dst.parent):
         return False
     stage = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".wtdeps-"))
@@ -269,15 +296,17 @@ def npm_groups(files: list[str]):
     Subtrees with their own lockfile belong to that lockfile's group only."""
     names = ("package.json", ".npmrc", *NODE_VERSION_FILES, *NPM_LOCKS)
     # Pre-filter with plain string ops: a monorepo index has tens of thousands of paths.
-    relevant = [f for f in files if "node_modules/" not in f and (f.rsplit("/", 1)[-1] in names or "/patches/" in "/" + f)]
+    relevant = [f for f in files if "node_modules/" not in f and (f.rsplit("/", 1)[-1] in names or "patches/" in f)]
     locks = [f for f in relevant if f.rsplit("/", 1)[-1] in NPM_LOCKS]
     lock_dirs = {_dir(f) for f in locks}
     for lock in locks:
         lock_dir = _dir(lock)
         pre = f"{lock_dir}/" if lock_dir else ""
         nested = [f"{d}/" for d in lock_dirs if d != lock_dir and d.startswith(pre)]
+        # patch-package keeps patches in <project>/patches/; other patches/ dirs (k8s overlays…) are unrelated.
         spec = sorted(f for f in relevant if f.startswith(pre) and not any(f.startswith(n) for n in nested)
-                      and (f == lock or f.rsplit("/", 1)[-1] not in NPM_LOCKS))
+                      and (f == lock or (f.rsplit("/", 1)[-1] in names and f.rsplit("/", 1)[-1] not in NPM_LOCKS)
+                           or f.startswith(pre + "patches/")))
         # .nvmrc / .node-version in an ancestor directory also decide which Node the install was built for.
         spec += sorted(f for f in relevant if f.rsplit("/", 1)[-1] in NODE_VERSION_FILES and f not in spec
                        and (not _dir(f) or pre.startswith(_dir(f) + "/")))
@@ -291,9 +320,36 @@ def npm_spec_of(files: list[str], lock: str) -> list[str]:
     return next((g[2] for g in npm_groups(files) if g[0] == lock), [])
 
 
+def workspace_targets(base: Path, lock_name: str, lock_dir: str) -> list[str] | None:
+    """node_modules dirs npm installs for this lockfile: the project's own plus each workspace's (the lockfile's
+    non-node_modules package keys), so stray nested package.json dirs are never cloned."""
+    try:
+        pkgs = json.loads((base / lock_name).read_text()).get("packages", {})
+    except (OSError, ValueError):
+        return None
+    pre = f"{lock_dir}/" if lock_dir else ""
+    return sorted({f"{pre}node_modules"} | {f"{pre}{k}/node_modules" for k in pkgs if k and "node_modules" not in k})
+
+
+def npm_quiet(nm: Path, hidden: Path) -> tuple | None:
+    """A fingerprint of node_modules that changes while npm is installing. npm writes the hidden lockfile last, so a
+    finished install leaves no top-level entry newer than it. None while an install looks in progress."""
+    try:
+        h = hidden.stat().st_mtime
+        # Dot entries are tool caches (.vite, .cache) that change without an install.
+        tops = [(e.name, e.stat(follow_symlinks=False).st_mtime) for e in os.scandir(nm) if not e.name.startswith(".")]
+    except OSError:
+        return None
+    if any(m > h + 2 for _, m in tops):
+        return None
+    return h, hidden.stat().st_size, sorted(tops)
+
+
 def clone_npm(new: Path, files: list[str], pool) -> list[str]:
     cloned = []
-    for lock, lock_dir, spec, targets in npm_groups(files):
+    for lock, lock_dir, spec, _ in npm_groups(files):
+        base_new = new / lock_dir if lock_dir else new
+        targets = workspace_targets(base_new, Path(lock).name, lock_dir) or []
         missing = [t for t in targets if not os.path.lexists(new / t)]
         if not missing:
             continue
@@ -304,28 +360,21 @@ def clone_npm(new: Path, files: list[str], pool) -> list[str]:
             if not same_bytes(d, new, [lock]) or sorted(npm_spec_of(d_files, lock)) != spec or not same_bytes(d, new, spec):
                 continue
             hidden = base / "node_modules" / ".package-lock.json"
-            # The install must postdate every spec file (a pull without reinstall, a removed patch) and match the lockfile.
+            # The install must postdate every spec file (a pull without reinstall), match the lockfile and be finished.
             try:
-                if hidden.stat().st_mtime < newest_mtime(d, spec, (lock_dir,)) or not npm_tree_current(base, Path(lock).name):
+                if hidden.stat().st_mtime < newest_mtime(d, spec) or not npm_tree_current(base, Path(lock).name):
                     continue
             except OSError:
                 continue
-            try:
-                before = (hidden.read_bytes(), hidden.stat().st_mtime)
-            except OSError:
+            before = npm_quiet(base / "node_modules", hidden)
+            if before is None:
                 continue
-
-            def unchanged(_tmp: Path) -> bool:
-                # Recheck the donor after the copy: a concurrent install there would leave a mixed tree.
-                try:
-                    return (hidden.read_bytes(), hidden.stat().st_mtime) == before
-                except OSError:
-                    return False
-            got = [t for t in missing if (d / t).is_dir() and clone_into(d / t, new / t, d, new, finish=unchanged)]
+            got = [t for t in missing if (d / t).is_dir() and clone_into(
+                d / t, new / t, d, new, finish=lambda _tmp: npm_quiet(base / "node_modules", hidden) == before)]
             if got:
                 cloned += got
                 log(f"cloned {', '.join(got)} from {d}")
-            break
+                break
     return cloned
 
 
@@ -347,13 +396,15 @@ def venv_prefix(venv: Path) -> Path | None:
 
 
 def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path) -> bool:
-    """In the staged clone at venv, point scripts, .pth files and editable-install redirectors at final (the venv's
-    real destination), replacing the donor checkout root (olds) with new_root. False if any old path remains or a python shebang points outside final."""
+    """In the staged clone at venv, point scripts, .pth files, editable-install redirectors and kernel specs at
+    final (the venv's real destination), replacing the donor checkout root (olds) with new_root. False if any old path
+    remains or an editable path is missing from the new worktree."""
     new_b, mask = str(new_root).encode(), b"\0WTDEPS\0"
     alts = b"|".join(re.escape(o.encode()) for o in sorted(olds, key=len, reverse=True))
-    pat = re.compile(rb"(?:" + alts + rb")(?=[/'\"\s]|$)", re.M)
-    new_pat = re.compile(re.escape(new_b) + rb"(?=[/'\"\s]|$)", re.M)
-    files = [venv / "pyvenv.cfg", *(venv / "bin").iterdir()]
+    pat = re.compile(rb"(?:" + alts + rb")(?=[/'\"\s:;,]|$)", re.M)
+    new_pat = re.compile(re.escape(new_b) + rb"(?=[/'\"\s:;,]|$)", re.M)
+    files = [venv / "pyvenv.cfg", *(venv / "bin").iterdir(), *venv.glob("share/jupyter/kernels/*/kernel.json"),
+             *(p for p in venv.glob("etc/**/*") if p.is_file() and p.stat().st_size < 1 << 20)]
     for sp in venv.glob("lib/python*/site-packages"):
         files += [*sp.glob("*.pth"), *sp.glob("*.py"), *sp.glob("*.egg-link"), *sp.glob("*.dist-info/direct_url.json")]
     real = venv.resolve()
@@ -374,15 +425,13 @@ def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path) -> boo
             data = f.read_bytes()
             if pat.search(new_pat.sub(mask, data)):
                 return False
-        first = data.split(b"\n", 1)[0]
-        if f.parent.name == "bin" and first.startswith(b"#!/") and b"python" in first and not first.startswith(b"#!" + str(final).encode() + b"/"):
-            return False
         # Editable installs and .pth entries must point at paths that exist in the new worktree (an uninitialised
         # submodule or an untracked build dir in the donor would leave imports broken while pip reports them installed).
         if f.suffix in (".pth", ".egg-link") or f.name.startswith("__editable__"):
             for m in re.finditer(re.escape(new_b) + rb"/[^\s'\"\0]*", data):
                 p = m.group().decode(errors="replace")
-                if not p.startswith(str(final) + "/") and p != str(final) and not os.path.exists(p):
+                if not p.startswith(str(final) + "/") and p != str(final) and not os.path.exists(p) \
+                        and not os.path.exists(p + ".py"):  # flat-layout finders map a module to its path minus .py
                     return False
     return True
 
@@ -428,7 +477,6 @@ def clone_venv(new: Path, rel: Path, files: list[str], pool) -> bool:
             log(f"cloned {venv.relative_to(d)} from {d}")
             return True
         log(f"skipped {venv.relative_to(d)} from {d}: clone, recheck or path rewrite failed")
-        return False
     return False
 
 
