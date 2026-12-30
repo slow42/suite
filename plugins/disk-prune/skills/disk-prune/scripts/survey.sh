@@ -23,7 +23,8 @@ fi
 # Worktrees: one git repo per .claude/worktrees dir; repo path kept absolute (basenames collide).
 find "$ROOT" -maxdepth 5 -type d -path '*/.claude/worktrees' -not -path '*/.claude/worktrees/*' \
   | sed 's#/\.claude/worktrees$##' | while read -r r; do git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && echo "$r"; done > "$OUT/repos.txt"
-tr '\n' '\0' < "$OUT/repos.txt" | xargs -0 bash "$(dirname "$0")/inuse.sh" > "$OUT/inuse.txt"
+tr '\n' '\0' < "$OUT/repos.txt" | xargs -0 bash "$(dirname "$0")/inuse.sh" > "$OUT/inuse.txt" \
+  || { echo "in-use check failed; refusing to classify worktrees" >&2; exit 1; }
 cat "$OUT/running_wt.txt" >> "$OUT/inuse.txt"; sort -u -o "$OUT/inuse.txt" "$OUT/inuse.txt"
 
 # PR states per repo in parallel; fork PRs count only when OPEN. OPEN beats MERGED beats CLOSED for reused branch names.

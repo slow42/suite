@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
 # Delete regenerable dirs (dir paths on stdin, from survey's deps.tsv column 2) inside worktrees, keeping code and git state.
-# Re-checks each worktree is idle (inuse.sh) and each dir is a real, gitignored dir; renames into the repo's trash, then a detached job deletes it.
+# Each dir must be a real, gitignored dir physically inside a registered, idle .claude worktree (inuse.sh, which must
+# succeed); it is renamed into a fresh trash dir and exactly those trash dirs are deleted by a detached job.
 set -uo pipefail
-here=$(dirname "$0"); repos=(); ok=0; mb=0
+here=$(dirname "$0"); . "$here/lib.sh"
 paths=$(cat); [ -n "$paths" ] || { echo "nothing to strip"; exit 0; }
-busy=$(sed -n 's#^\(.*\)/\.claude/worktrees/.*#\1#p' <<< "$paths" | sort -u | tr '\n' '\0' | xargs -0 bash "$here/inuse.sh")
+repos=$(while read -r d; do [ -e "$d" ] && repo_of "$d"; done <<< "$paths" | sort -u)
+busy=$(tr '\n' '\0' <<< "$repos" | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
+trashes=(); ok=0
 while read -r d; do
   [ -e "$d" ] || continue   # its worktree was removed in the same run
-  w=$(sed -n 's#^\(.*/\.claude/worktrees/[^/]*\)/.*#\1#p' <<< "$d"); r=${w%/.claude/worktrees/*}
-  [ -n "$w" ] && [ -d "$d" ] && [ ! -L "$d" ] || { echo "SKIP not a dir inside a worktree: $d"; continue; }
+  [ -d "$d" ] && [ ! -L "$d" ] || { echo "SKIP not a real dir: $d"; continue; }
+  w=$(worktree_of "$d") || { echo "SKIP not inside a registered .claude worktree: $d"; continue; }
+  case "$(cd "$d/.." && pwd -P)/" in "$(cd "$w" && pwd -P)/"*) ;; *) echo "SKIP reached through a symlink: $d"; continue;; esac
   grep -qxF "$w" <<< "$busy" && { echo "SKIP worktree in use: $d"; continue; }
   git -C "$w" check-ignore -q "${d#"$w"/}" 2>/dev/null || { echo "SKIP not gitignored: $d"; continue; }
-  mkdir -p "$r/.claude/worktrees/.trash" && mv "$d" "$r/.claude/worktrees/.trash/$(basename "$w").$(tr / _ <<< "${d#"$w"/}").$$" \
-    && ok=$((ok+1)) && repos+=("$r")
+  t=$(new_trash "$(repo_of "$w")") || { echo "SKIP unsafe trash location: $d"; continue; }
+  trashes+=("$t")
+  mv "$d" "$t/" && ok=$((ok+1))
 done <<< "$paths"
 echo "stripped: $ok dirs (space frees as background delete runs; reinstall deps before using those worktrees)"
-for r in $(printf '%s\n' "${repos[@]}" | sort -u); do
-  nohup bash -c 'ls -d "$1"/.claude/worktrees/.trash/* 2>/dev/null | xargs -P 8 -I{} rm -rf {}' _ "$r" >/dev/null 2>&1 &
-done
+bg_delete "${trashes[@]:-}"
