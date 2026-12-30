@@ -15,6 +15,7 @@ while read -r d; do
   case "$(cd "$d/.." && pwd -P)/" in "$(cd "$w" && pwd -P)/"*) ;; *) echo "SKIP reached through a symlink: $d"; continue;; esac
   grep -qxF "$w" <<< "$busy" && { echo "SKIP worktree in use: $d"; continue; }
   git -C "$w" check-ignore -q "${d#"$w"/}" 2>/dev/null || { echo "SKIP not gitignored: $d"; continue; }
+  busy_now "$(repo_of "$w")" "$w" && { echo "SKIP in use (re-check): $d"; continue; }
   t=$(new_trash "$(repo_of "$w")") || { echo "SKIP unsafe trash location: $d"; continue; }
   trashes+=("$t")
   mv "$d" "$t/" && ok=$((ok+1))

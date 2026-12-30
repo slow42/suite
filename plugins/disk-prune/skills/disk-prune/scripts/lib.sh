@@ -29,3 +29,14 @@ bg_delete() {
   [ ${#a[@]} -gt 0 ] && { nohup rm -rf -- "${a[@]}" >/dev/null 2>&1 & }
   return 0
 }
+
+# busy_now <repo> <worktree>: fresh check right before a destructive step. Succeeds (busy) when the worktree or one
+# nested in it is locked, contains another registered worktree, or holds a process cwd, or when a check cannot run.
+busy_now() {
+  local r=$1 w=$2 wl cwds
+  wl=$(git -C "$r" worktree list --porcelain 2>/dev/null) || return 0
+  awk -v w="$w" '/^worktree /{p=substr($0,10)} (p==w || index(p, w"/")==1) && /^locked/{x=1}
+    /^worktree / && index(p, w"/")==1 {x=1} END{exit !x}' <<< "$wl" && return 0
+  cwds=$(lsof -d cwd -Fn 2>/dev/null) || return 0
+  sed -n 's/^n//p' <<< "$cwds" | awk -v w="$w" '$0==w || index($0, w"/")==1 {x=1} END{exit !x}'
+}

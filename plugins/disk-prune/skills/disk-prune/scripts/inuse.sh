@@ -4,23 +4,27 @@
 # last RECENT_MIN minutes (default 360; an idle subagent holds no cwd between commands).
 # Exits non-zero if any check cannot run, so callers fail closed.
 set -uo pipefail
-roots=$(mktemp); trap 'rm -f "$roots"' EXIT
+roots=$(mktemp); locks=$(mktemp); trap 'rm -f "$roots" "$locks"' EXIT
 for r in "$@"; do
   wl=$(git -C "$r" worktree list --porcelain) || { echo "inuse: git worktree list failed: $r" >&2; exit 1; }
   awk -v d="$r/.claude/worktrees/" '/^worktree /{w=substr($0,10); if (index(w,d)==1) print w}' <<< "$wl" >> "$roots"
-  awk -v d="$r/.claude/worktrees/" '/^worktree /{w=substr($0,10)} /^locked/ && index(w,d)==1 {print w}' <<< "$wl"
+  awk '/^worktree /{w=substr($0,10)} /^locked/{print w}' <<< "$wl" >> "$locks"
 done
 [ -s "$roots" ] || exit 0
 
-# Paths that point inside a worktree, mapped to its root by prefix.
+# Paths at or inside a worktree, mapped by prefix to every root that encloses them (nested worktrees included).
 under_roots() { awk 'NR==FNR{r[$0]=1; next} {for (x in r) if ($0==x || index($0, x"/")==1) print x}' "$roots" -; }
 
+under_roots < "$locks" || { echo "inuse: lock mapping failed" >&2; exit 1; }
+
 cwds=$(lsof -d cwd -Fn 2>/dev/null) || { echo "inuse: lsof failed" >&2; exit 1; }
-sed -n 's/^n//p' <<< "$cwds" | under_roots
+sed -n 's/^n//p' <<< "$cwds" | under_roots || { echo "inuse: cwd mapping failed" >&2; exit 1; }
 
 if docker info >/dev/null 2>&1; then   # Docker not running means no running stacks
   stacks=$(docker compose ls --format json) || { echo "inuse: docker compose ls failed" >&2; exit 1; }
-  jq -r '.[] | select(.Status | test("running|restarting|paused")) | .ConfigFiles' <<< "$stacks" | tr ',' '\n' | under_roots
+  cfgs=$(jq -r '.[] | select(.Status | test("running|restarting|paused")) | .ConfigFiles' <<< "$stacks") \
+    || { echo "inuse: parsing compose stacks failed" >&2; exit 1; }
+  tr ',' '\n' <<< "$cfgs" | under_roots || { echo "inuse: stack mapping failed" >&2; exit 1; }
 fi
 
 while read -r w; do

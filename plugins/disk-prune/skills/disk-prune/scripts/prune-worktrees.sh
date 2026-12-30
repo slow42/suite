@@ -20,6 +20,7 @@ while read -r p; do
     echo "SKIP detached HEAD not on any ref: $p"; continue; fi
   if grep -qv '^??' <<< "$st" && [ -n "$st" ]; then echo "SKIP tracked edits: $p"; continue; fi
   if [ $UNTR_OK = 0 ] && grep -q '^??' <<< "$st"; then echo "SKIP untracked files: $p"; continue; fi
+  busy_now "$r" "$p" && { echo "SKIP in use (re-check): $p"; continue; }
   t=$(new_trash "$r") || { echo "SKIP unsafe trash location: $p"; continue; }
   trashes+=("$t")
   mv "$p" "$t/" && ok=$((ok+1)) && pruned+=("$r")
