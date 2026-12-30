@@ -1,10 +1,17 @@
-# worktree-deps (Claude Code only)
+# machine-hygiene
+
+| Part | What | Runs in |
+|---|---|---|
+| `disk-prune` skill | Survey and prune Docker stacks/images/volumes/build cache, stale `.claude/worktrees` and deps in idle worktrees, with a free-space histogram. Say "disk is full" or `/disk-prune`. | Claude Code, Codex, Cursor |
+| worktree-deps hook | Copy-on-write clones deps into new worktrees (below) | Claude Code only |
+
+suite-sync enables it automatically; to install by hand: `/plugin install machine-hygiene --marketplace slow42/suite`.
+
+## worktree-deps hook
 
 Worktrees under `.claude/worktrees/` (subagent `isolation: "worktree"`, `EnterWorktree`, `/wt`) get copy-on-write clones of `node_modules` and `.venv` instead of fresh multi-GB installs. Worktree creation and removal stay Claude Code's own; nothing changes until an agent installs dependencies.
 
-suite-sync enables it automatically; to install by hand: `/plugin install worktree-deps --marketplace slow42/suite`.
-
-## How it works
+### How it works
 
 A `PreToolUse` hook on Bash splits the command into steps (following `cd` and subshells, skipping comments and redirections) and looks for project installs: `npm install`/`i`/`add`, `pip install`, `python -m pip install`, `uv sync`/`uv pip install`. Global, `--user`, `--target` and `--prefix` installs are ignored, and so is `npm ci`, which deletes `node_modules` before installing. A bare `pip`/`python -m pip` counts only after `source …/activate` in the same command (otherwise it installs into whatever Python is on PATH); `.venv/bin/pip` and `uv` always count. A `package.json` without its own lockfile that isn't a workspace is a standalone project and gets nothing. Only the npm project the install runs in is cloned, and only while its `node_modules` is missing. When one targets a registered `.claude/worktrees/<name>` checkout that is missing its deps, the hook first clones them from the main checkout or a sibling worktree:
 
@@ -15,11 +22,11 @@ A `PreToolUse` hook on Bash splits the command into steps (following `cd` and su
 
 The install command then runs as an incremental no-op. The hook never blocks a command; any error (or a heredoc in the command) leaves the command to run unchanged. Submodules, bare repos and checkouts outside `.claude/worktrees/` are never touched.
 
-## Measured
+### Measured
 
 A marketplace worktree took 35–70 s and ~0.9 GB, against ~3 GB for a fresh install. The follow-up `npm install` then ran in 18 s.
 
-## Caveats
+### Caveats
 
 - Only npm lockfiles are cloned (no pnpm or yarn).
 - `rm -rf node_modules` in one command and `npm install` in the next restores a clone; do both in one command (or use `npm ci`) for a truly clean install.
