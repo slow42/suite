@@ -15,7 +15,8 @@ while read -r d; do
   w=$(worktree_of "$d") || { echo "SKIP not inside a registered .claude worktree: $d"; continue; }
   case "$(cd "$d/.." && pwd -P)/" in "$(cd "$w" && pwd -P)/"*) ;; *) echo "SKIP reached through a symlink: $d"; continue;; esac
   has_line "$busy" "$w" && { echo "SKIP worktree in use: $d"; continue; }
-  git -C "$w" check-ignore -q "${d#"$w"/}" 2>/dev/null || { echo "SKIP not gitignored: $d"; continue; }
+  rel=${d#"$w"/}
+  git -C "$w" check-ignore -q "${rel%/}/" 2>/dev/null || { echo "SKIP not gitignored: $d"; continue; }
   busy_now "$(repo_of "$w")" "$w" && { echo "SKIP in use (re-check): $d"; continue; }
   t=$(new_trash "$(repo_of "$w")") || { echo "SKIP unsafe trash location: $d"; continue; }
   if mv "$d" "$t/"; then trashes+=("$t"); ok=$((ok+1)); else rmdir "$t" 2>/dev/null; echo "SKIP move failed: $d (check $t)"; fi

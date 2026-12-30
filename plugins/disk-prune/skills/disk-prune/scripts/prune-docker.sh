@@ -2,7 +2,7 @@
 # Tear down named compose projects in parallel, then run only the prunes asked for.
 # Usage: prune-docker.sh [--images] [--volumes <approved-list-file>] [--build-cache] [--with-volumes <project>]... [project ...]
 # Bare projects keep their volumes; --with-volumes <project> also deletes that project's volumes. List each project once.
-# --volumes removes only the names in the file (the survey's unused_volumes.txt the user approved); in-use ones are refused by Docker.
+# --volumes removes only the names in the file (bare names the user approved from the survey); in-use ones are refused by Docker.
 set -uo pipefail
 DISK=${DISK:-$( [ -d /System/Volumes/Data ] && echo /System/Volumes/Data || echo / )}  # macOS data volume, else root
 IMG=0 VOLS="" BLD=0; projects=()   # entries are v:<project> (delete volumes) or k:<project> (keep)

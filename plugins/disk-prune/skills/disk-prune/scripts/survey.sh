@@ -28,14 +28,20 @@ if [ $ds = 0 ]; then
   done < "$OUT/stopped.tsv" > "$OUT/stack_volumes.tsv"
   awk -F'\t' '{printf "  %s  %s  volume %s %s\n", $1, $2, $3, $4}' "$OUT/stack_volumes.tsv"
   # Orphaned named volumes, minus any belonging to a listed stack: those are only deleted by that stack's own answer.
-  docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Label "com.docker.compose.project"}}' \
-    | awk -F'\t' 'FILENAME!="-"{stack[$1]=1; next} !($2 in stack){print $1}' "$OUT/stacks.tsv" - > "$OUT/unused_volumes.txt" \
-    || { : > "$OUT/unused_volumes.txt"; echo "listing unused volumes failed; offering none"; }
-  echo "unused volumes (already orphaned): $(wc -l < "$OUT/unused_volumes.txt") -> $OUT/unused_volumes.txt"
+  # unused_volumes.tsv is (name, compose project or -, size); the .txt of bare names is what prune-docker.sh reads.
+  { docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Label "com.docker.compose.project"}}' \
+    | awk -F'\t' 'FILENAME!="-"{stack[$1]=1; next} !($2 in stack){print $1"\t"($2==""?"-":$2)}' "$OUT/stacks.tsv" - \
+    | while IFS=$'\t' read -r v proj; do
+        size=$(printf '%s\n' "$dfv" | jq -r --arg v "$v" '.Volumes[] | select(.Name==$v) | .Size' 2>/dev/null)
+        printf '%s\t%s\t%s\n' "$v" "$proj" "${size:-?}"
+      done > "$OUT/unused_volumes.tsv" && cut -f1 "$OUT/unused_volumes.tsv" > "$OUT/unused_volumes.txt"; } \
+    || { : > "$OUT/unused_volumes.tsv"; : > "$OUT/unused_volumes.txt"; echo "listing unused volumes failed; offering none"; }
+  echo "unused volumes (already orphaned): $(wc -l < "$OUT/unused_volumes.txt") -> $OUT/unused_volumes.tsv"
+  awk -F'\t' '{printf "  %s  project %s  %s\n", $1, $2, $3}' "$OUT/unused_volumes.tsv"
 else
   echo "docker not running or unreachable; skipping"
   rm -f "$OUT/dockerdf.json"
-  : > "$OUT/stopped.tsv"; : > "$OUT/stack_volumes.tsv"; : > "$OUT/unused_volumes.txt"
+  : > "$OUT/stopped.tsv"; : > "$OUT/stack_volumes.tsv"; : > "$OUT/unused_volumes.txt"; : > "$OUT/unused_volumes.tsv"
 fi
 
 : > "$OUT/omitted.txt"
@@ -100,8 +106,10 @@ stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branc
   if [ -z "$st" ]; then dirty=0; untr=0; else dirty=$(printf '%s\n' "$st" | grep -vc "^??"); untr=$(printf '%s\n' "$st" | grep -c "^??"); fi
   local_only=$(git -C "$p" rev-list --count HEAD --not --remotes 2>/dev/null || echo "?")
   sz=0
-  on=$(git -C "$p" for-each-ref --contains HEAD --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null \
-    | awk -v b="$b" '$0!=b && $0!~/\/HEAD$/ && substr($0,index($0,"/")+1)!=b {print; exit}')
+  # Full refnames: `:short` turns refs/remotes/origin/HEAD into a bare `origin`.
+  on=$(git -C "$p" for-each-ref --contains HEAD --format='%(refname)' refs/heads refs/remotes 2>/dev/null \
+    | awk -v b="$b" '/^refs\/remotes\/.*\/HEAD$/ || $0=="refs/heads/"b {next}
+        { n=$0; if (sub(/^refs\/remotes\//,"",n)) { if (substr(n,index(n,"/")+1)==b) next } else sub(/^refs\/heads\//,"",n); print n; exit }')
   # GNU `stat -f` means filesystem info and pollutes stdout, so pick by OS; unknown birth counts as new.
   if [ "$(uname)" = Darwin ]; then born=$(/usr/bin/stat -f %B "$p" 2>/dev/null) || born=0
   else born=$(stat -c %W "$p" 2>/dev/null) || born=0; fi
@@ -149,16 +157,39 @@ awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
     print t, s, $0 }' "$OUT/wt_prs.tsv" "$OUT/inuse.txt" "$OUT/wt_raw.tsv" \
   > "$OUT/classified.tsv"
 
+# base_branches <repo>: the common base branch names plus whatever each remote's HEAD points to, one per line.
+base_branches() {
+  local heads
+  heads=$(git -C "$1" for-each-ref --format='%(symref)' 'refs/remotes/*/HEAD' 2>/dev/null) || return 1
+  printf 'main\nmaster\ndevelop\n'; printf '%s\n' "$heads" | sed 's#^refs/remotes/[^/]*/##'
+}
+
+# on_base <repo> <worktree>: HEAD is already on a base branch, i.e. the worktree shows no commits of its own.
+on_base() {
+  local refs bases n
+  bases=$(base_branches "$1") || return 1
+  refs=$(git -C "$2" for-each-ref --contains HEAD --format='%(refname)' refs/heads refs/remotes 2>/dev/null \
+    | sed -e '/^refs\/remotes\/.*\/HEAD$/d' -e 's#^refs/heads/##' -e 's#^refs/remotes/[^/]*/##') || return 1
+  while IFS= read -r n; do
+    [ -n "$n" ] && has_line "$bases" "$n" && return 0
+  done < <(printf '%s\n' "$refs")
+  return 1
+}
+
 # open_pr <repo> <worktree> <branch> <on_ref>: 0 an open PR covers it (by any branch name it goes by, or head sha),
-# 1 none, 2 cannot tell. Covers pushes such as HEAD:other-name.
+# 1 none, 2 cannot tell. Covers pushes such as HEAD:other-name. Base branches are never inferred as its name, or one
+# open release PR from `develop` would cover everything reachable from develop.
 open_pr() {
-  local r=$1 p=$2 b=$3 on=$4 head up refs names
+  local r=$1 p=$2 b=$3 on=$4 head up refs names bases
+  bases=$(base_branches "$r") || return 2
   head=$(git -C "$p" rev-parse HEAD 2>/dev/null) || return 2
   up=$(git -C "$r" config "branch.$b.merge" 2>/dev/null)
   refs=$(git -C "$p" for-each-ref --points-at HEAD --format='%(refname)' refs/heads refs/remotes 2>/dev/null) || return 2
-  names=$(printf '%s\n' "$b" "${up#refs/heads/}" "$on" "${on#*/}"; printf '%s\n' "$refs" | sed -e 's#^refs/heads/##' -e 's#^refs/remotes/[^/]*/##')
-  NAMES=$names awk -F'\t' -v r="$r" -v h="$head" '
-    BEGIN{n=split(ENVIRON["NAMES"],a,"\n"); for(i=1;i<=n;i++) if (a[i]!="" && a[i]!="-" && a[i]!="HEAD") want[a[i]]=1}
+  names=$(printf '%s\n' "${up#refs/heads/}" "$on" "${on#*/}"; printf '%s\n' "$refs" | sed -e 's#^refs/heads/##' -e 's#^refs/remotes/[^/]*/##')
+  NAMES=$names BASES=$bases B=$b awk -F'\t' -v r="$r" -v h="$head" '
+    BEGIN{n=split(ENVIRON["BASES"],a,"\n"); for(i=1;i<=n;i++) base[a[i]]=1
+      n=split(ENVIRON["NAMES"],a,"\n"); for(i=1;i<=n;i++) if (a[i]!="" && a[i]!="-" && a[i]!="HEAD" && !(a[i] in base)) want[a[i]]=1
+      if (ENVIRON["B"]!="-") want[ENVIRON["B"]]=1}
     $1==r && $2=="" {ok=1} $1==r && $2!="" && (($2 in want) || $3==h) {hit=1}
     END{exit hit?0:ok?1:2}' "$OUT/openprs.tsv"
 }
@@ -186,11 +217,12 @@ verify() {
     done < <(printf '%s\n' "$prs")
     case $st in MERGED|CLOSED) t=A${t#[AB]}; s=$st;; '') ;; *) t=KEEP; s=$st;; esac
   fi
+  [[ $t != KEEP && $s == on:* ]] && on_base "$r" "$p" && s=unstarted
   [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0
   f[0]=$t; f[1]=$s; f[9]=$sz
   (IFS=$'\t'; echo "${f[*]}")
 }
-export OUT; export -f verify open_pr covers
+export OUT; export -f verify open_pr covers base_branches on_base has_line
 tr '\n' '\0' < "$OUT/classified.tsv" | xargs -0 -n1 -P 16 bash -c 'verify "$1"' _ \
   | sort -t$'\t' -k1,1 -k10,10nr > "$OUT/worktrees.tsv"
 echo "cols: tier pr repo path branch age_d tracked_dirty untracked local_only_commits MB(candidates only) locked on_ref born_d"
@@ -202,7 +234,7 @@ deps_one() {
   find "$p" -maxdepth 4 \( -name .git -o -name .claude \) -prune -o -type d \( -name node_modules -o -name .venv -o -name venv -o -name .mypy_cache \
       -o -name .pytest_cache -o -name .ruff_cache -o -name .next -o -name .turbo \) -prune -print 2>/dev/null \
     | while read -r d; do
-        [ -L "$d" ] && continue; git -C "$p" check-ignore -q "${d#"$p"/}" 2>/dev/null || continue
+        [ -L "$d" ] && continue; git -C "$p" check-ignore -q "${d#"$p"/}/" 2>/dev/null || continue
         printf '%s\t%s\t%s\n' "$p" "$d" "$(du -sm "$d" 2>/dev/null | cut -f1)"
       done
 }

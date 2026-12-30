@@ -8,6 +8,7 @@ set -uo pipefail
 # Lists live in variables: temp files, here-strings and heredocs all fail on a full disk, which is when this runs.
 roots="" locks=""
 for r in "$@"; do
+  [ -n "$r" ] || continue   # `cd ""` would silently check the current directory's repo
   r=$(cd "$r" && pwd -P) || { echo "inuse: cannot resolve repo path" >&2; exit 1; }   # git reports physical paths
   wl=$(git -C "$r" worktree list --porcelain) || { echo "inuse: git worktree list failed: $r" >&2; exit 1; }
   out=$(printf '%s\n' "$wl" | awk -v d="$r/.claude/worktrees/" '/^worktree /{w=substr($0,10); if (index(w,d)==1) print w}') \
@@ -26,8 +27,8 @@ under_roots() {
 
 printf '%s' "$locks" | under_roots || { echo "inuse: lock mapping failed" >&2; exit 1; }
 
-cwds=$(lsof -d cwd -Fn 2>/dev/null) || { echo "inuse: lsof failed" >&2; exit 1; }
-printf '%s\n' "$cwds" | sed -n 's/^n//p' | under_roots || { echo "inuse: cwd mapping failed" >&2; exit 1; }
+cwds=$(cwd_paths) || { echo "inuse: lsof failed" >&2; exit 1; }
+printf '%s\n' "$cwds" | under_roots || { echo "inuse: cwd mapping failed" >&2; exit 1; }
 
 docker_state; ds=$?
 [ $ds != 2 ] || { echo "inuse: cannot tell whether Docker is running" >&2; exit 1; }

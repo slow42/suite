@@ -64,6 +64,19 @@ bg_delete() {
   return 0
 }
 
+# cwd_paths: print every process cwd; fails if lsof fails or still escapes a path (\x..), which would never match.
+# A UTF-8 locale is forced because under LC_ALL=C lsof escapes every non-ASCII byte.
+cwd_paths() {
+  local out loc=C.UTF-8 all
+  all=$(locale -a 2>/dev/null)
+  case $'\n'$all$'\n' in *$'\n'en_US.UTF-8$'\n'*|*$'\n'en_US.utf8$'\n'*) loc=en_US.UTF-8 ;; esac
+  out=$(LC_ALL=$loc lsof -d cwd -Fn 2>/dev/null) || return 1
+  case $out in *'\x'*)
+    printf '%s\n' "$out" | grep -F '\x' | sed -n '1s/^n/escaped cwd path in lsof output: /p' >&2; return 1 ;;
+  esac
+  printf '%s\n' "$out" | sed -n 's/^n//p'
+}
+
 # busy_now <repo> <worktree>: fresh check right before a destructive step. Succeeds (busy) when the worktree or one
 # nested in it is locked, contains another registered worktree, or holds a process cwd, or when a check cannot run.
 busy_now() {
@@ -72,7 +85,7 @@ busy_now() {
   hit=$(printf '%s\n' "$wl" | awk -v w="$w" '/^worktree /{p=substr($0,10)} (p==w || index(p, w"/")==1) && /^locked/{x=1}
     /^worktree / && index(p, w"/")==1 {x=1} END{if (x) print "busy"}') || return 0
   [ -z "$hit" ] || return 0
-  cwds=$(lsof -d cwd -Fn 2>/dev/null) || return 0
-  hit=$(printf '%s\n' "$cwds" | sed -n 's/^n//p' | awk -v w="$w" '$0==w || index($0, w"/")==1 {x=1} END{if (x) print "busy"}') || return 0
+  cwds=$(cwd_paths) || return 0
+  hit=$(printf '%s\n' "$cwds" | awk -v w="$w" '$0==w || index($0, w"/")==1 {x=1} END{if (x) print "busy"}') || return 0
   [ -n "$hit" ]
 }

@@ -15,6 +15,7 @@ Run `bash scripts/survey.sh $D` in the foreground, then `bash scripts/disk-chart
 
 Tiers (branches are always kept, so committed work survives every tier):
 - **A**: no tracked edits, and either the PR is merged or closed and HEAD is its head commit or behind it (a reused branch name with newer commits counts as no PR), or there is no PR and HEAD is already on another branch (`pr` column `on:<ref>`, typically a finished subagent worktree) and the worktree is a day old.
+- **`unstarted`** (`pr` column, tier A): HEAD is already on a base branch (main, master, develop or a remote's default), so the worktree shows no commits of its own. It may have just been set up, or hold only ignored local files (`.env`, sqlite) that removal destroys.
 - **B**: no PR, no tracked edits, last commit ≥7 days (`MIN_AGE_DAYS`) and the worktree is a day old (unknown creation time, `born_d` 0, is never B). `local_only_commits` > 0 means work lives only in the branch: say so.
 - **`*` suffix**: has untracked files that removal deletes. List them with `git -C <path> status --porcelain --untracked-files=normal`.
 - **KEEP**: open PR, tracked edits, recent, in use, detached HEAD no ref contains, a nested worktree inside, initialized submodules (their commits would be lost), or a git/gh call failed. Never offer these.
@@ -30,15 +31,17 @@ Every removal, in every tier, also deletes the worktree's ignored files (`.env.l
 
 ## 2. Ask
 
-One multi-select question (the ask-user tool if the agent has one, else a numbered list): unused images, unused volumes, build cache, tier A, tier B, include `*` rows, strip deps in idle worktrees, delete leftover trash (only if `$D/trash.tsv` is non-empty). Show GB per option from the plan chart. Unused volumes means the orphaned named volumes in `$D/unused_volumes.txt` (listed stacks' volumes are excluded): show that list in the option.
+One multi-select question (the ask-user tool if the agent has one, else a numbered list): unused images, unused volumes, build cache, tier A, `unstarted` rows (their own option, never part of tier A: list their paths and say they may hold only ignored local files), tier B, include `*` rows, strip deps in idle worktrees, delete leftover trash (only if `$D/trash.tsv` is non-empty). Show GB per option from the plan chart. Unused volumes means the orphaned volumes in `$D/unused_volumes.tsv` (name, compose project or `-`, size; listed stacks' volumes are excluded). The option covers only rows with project `-`: show that list in it.
+
+Ask about project-labelled unused volumes separately, per project, naming volumes and sizes: they are usually a removed stack's databases.
 
 Then ask about each stopped stack separately, naming its volumes and sizes from `$D/stack_volumes.tsv`, with three choices: leave it; remove containers but keep volumes; remove containers **and permanently delete its volumes** (databases included, plus anonymous volumes). Never infer volume deletion from a general yes; if a stack's volumes are `?`, do not offer deletion. Kept volumes show up as orphaned in the next survey.
 
 ## 3. Apply, charting free space
 
 1. Start `bash scripts/disk-chart.sh record $D/free.log` in the background.
-2. Docker, in the background (image prune alone can exceed 10 min on Docker Desktop): `bash scripts/prune-docker.sh [--images] [--volumes $D/unused_volumes.txt] [--build-cache] [--with-volumes <project>]… [<project>…]`, flags for the chosen options only: `--with-volumes` only for stacks whose volume deletion the user chose, bare names for keep-volumes. It re-checks each stack and skips any that came back up.
-3. Worktrees, concurrently: `awk -F'\t' '<tier filter> {print $4}' $D/worktrees.tsv | bash scripts/prune-worktrees.sh [--untracked-ok]`. Returns in seconds: dirs are renamed into a gitignored trash and deleted by a detached job. It re-checks use and edits and prints every SKIP.
+2. If any volumes were approved, write their names, one per line, to `$D/approved_volumes.txt` (all unlabelled ones: `awk -F'\t' '$2=="-"{print $1}' $D/unused_volumes.tsv`; then append each approved project's: `awk -F'\t' '$2=="<project>"{print $1}' $D/unused_volumes.tsv`). Docker, in the background (image prune alone can exceed 10 min on Docker Desktop): `bash scripts/prune-docker.sh [--images] [--volumes $D/approved_volumes.txt] [--build-cache] [--with-volumes <project>]… [<project>…]`, flags for the chosen options only: `--with-volumes` only for stacks whose volume deletion the user chose, bare names for keep-volumes. It re-checks each stack and skips any that came back up.
+3. Worktrees, concurrently, as two calls because `--untracked-ok` applies to every path it is given. Clean rows: `awk -F'\t' '<tier filter> && $1!~/\*$/ {print $4}' $D/worktrees.tsv | bash scripts/prune-worktrees.sh`. Then, only if `*` rows were chosen: `awk -F'\t' '<tier filter> && $1~/\*$/ {print $4}' $D/worktrees.tsv | bash scripts/prune-worktrees.sh --untracked-ok`. The tier filter includes `$2=="unstarted"` rows only if that option was chosen. Each returns in seconds: dirs are renamed into a gitignored trash and deleted by a detached job. It re-checks use and edits and prints every SKIP.
 4. Deps, after step 3: `cut -f2 $D/deps.tsv | bash scripts/strip-deps.sh`. Same trash mechanism; dirs of worktrees removed in step 3 are ignored.
 
 5. Leftover trash, if chosen: `cut -f1 $D/trash.tsv | bash scripts/prune-trash.sh`. It runs in the foreground and prints what it could not delete; for permission errors give the user the `sudo rm -rf` command rather than running it.
