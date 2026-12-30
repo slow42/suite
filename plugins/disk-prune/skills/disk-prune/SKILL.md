@@ -16,15 +16,15 @@ Tiers (branches are always kept, so committed work survives every tier):
 - **B**: no PR, no tracked edits, last commit ≥7 days (`MIN_AGE_DAYS`). `local_only_commits` > 0 means work lives only in the branch: say so.
 - **`*` suffix**: has untracked files that removal deletes. List them with `git -C <path> status --porcelain --untracked-files=normal`.
 - **KEEP**: open PR, tracked edits, recent, in use, detached HEAD no ref contains, initialized submodules (their commits would be lost), or a git/gh call failed. Never offer these.
-- **In use** (`$D/inuse.txt`, from `scripts/inuse.sh`): a process has its cwd inside, git has it locked, a running stack's config or a running container's bind mount is inside it, or a non-deps file changed in the last `RECENT_MIN` minutes (default 360). Every apply script re-checks this.
+- **In use** (`$D/inuse.txt`, from `scripts/inuse.sh`): a process has its cwd inside, git has it locked, any compose stack's config or any container's bind mount (running or stopped) is inside it, or a non-deps file changed in the last `RECENT_MIN` minutes (default 360). Every apply script re-checks this. To remove a worktree held by a stack, remove that stack first, then re-run the survey. Removing containers lifts this protection even when volumes are kept, so warn that data bind-mounted inside the worktree becomes deletable. With Docker not running these references are invisible: start it first if stacks must be protected.
 
 Deps: `$D/deps.tsv` lists gitignored `node_modules`, `.venv`, `venv`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.next` and `.turbo` dirs in every idle worktree, KEEP rows included (worktree, dir, MB). Stripping them keeps code, commits and untracked files; the user reinstalls deps before working there again. Deps are usually most of a worktree's size.
 
-Removal also deletes ignored files (`node_modules`, `.venv`, `.env`), which matters only for `*` and B rows with local config.
+Every removal, in every tier, also deletes the worktree's ignored files (`.env.local`, sqlite databases, bind-mounted data dirs, `node_modules`), which git cannot restore: say so when offering tiers.
 
 ## 2. Ask
 
-One multi-select question (the ask-user tool if the agent has one, else a numbered list): unused images, unused volumes, build cache, tier A, tier B, include `*` rows, strip deps in idle worktrees. Show GB per option from the plan chart. Unused volumes means the orphaned named volumes in `$D/unused_volumes.txt`: show that list in the option.
+One multi-select question (the ask-user tool if the agent has one, else a numbered list): unused images, unused volumes, build cache, tier A, tier B, include `*` rows, strip deps in idle worktrees. Show GB per option from the plan chart. Unused volumes means the orphaned named volumes in `$D/unused_volumes.txt` (listed stacks' volumes are excluded): show that list in the option.
 
 Then ask about each stopped stack separately, naming its volumes and sizes from `$D/stack_volumes.tsv`, with three choices: leave it; remove containers but keep volumes; remove containers **and permanently delete its volumes** (databases included, plus anonymous volumes). Never infer volume deletion from a general yes; if a stack's volumes are `?`, do not offer deletion. Kept volumes show up as orphaned in the next survey.
 

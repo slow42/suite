@@ -13,7 +13,8 @@ while [ $# -gt 0 ]; do case $1 in
 for e in ${projects[@]+"${projects[@]}"}; do
   p=${e#?:}; flag=""; [ "${e%%:*}" = v ] && flag=-v
   states=$(docker ps -a --filter "label=com.docker.compose.project=$p" --format '{{.State}}') || { echo "SKIP state check failed: $p"; continue; }
-  if grep -qvE '^(exited|created|dead)$' <<< "$states" && [ -n "$states" ]; then echo "SKIP live stack: $p"; continue; fi
+  live=$(printf '%s\n' "$states" | sed -E '/^(exited|created|dead)?$/d') || { echo "SKIP state check failed: $p"; continue; }
+  [ -z "$live" ] || { echo "SKIP live stack: $p"; continue; }
   { docker compose -p "$p" down $flag --remove-orphans >/dev/null 2>&1 || echo "FAILED down: $p"; } &
 done; wait
 log=$(mktemp)

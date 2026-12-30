@@ -1,6 +1,9 @@
 # Sourced by the other scripts. Trash dirs are per run, inside a verified physical <repo>/.claude/worktrees, and only
 # the exact dirs this run created are ever deleted.
 
+# has_line <text> <line>: exact whole-line match in pure bash, since here-strings need temp space that a full disk lacks.
+has_line() { case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) return 0 ;; esac; return 1; }
+
 # repo_of <path inside a worktree>: print the main checkout's root (from git, not from parsing the path).
 repo_of() {
   local c; c=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
@@ -30,10 +33,11 @@ has_submodules() {
   gd=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 0
   [ -e "$gd/modules" ] && return 0
   idx=$(git -C "$1" -c core.quotePath=false ls-files --stage 2>/dev/null) || return 0
-  while IFS= read -r path; do
-    case $path in '') ;; '"'*) return 0 ;; *) [ -e "$1/$path/.git" ] && return 0 ;; esac
-  done <<< "$(awk -F'\t' '/^160000 /{print $2}' <<< "$idx")"
-  return 1
+  idx=$(printf '%s\n' "$idx" | awk -F'\t' '/^160000 /{print $2}') || return 0
+  # Reads every line before exiting so no writer is killed by SIGPIPE.
+  printf '%s\n' "$idx" | { hit=1; while IFS= read -r path; do
+      case $path in '') ;; '"'*) hit=0 ;; *) [ -e "$1/$path/.git" ] && hit=0 ;; esac
+    done; exit $hit; }
 }
 
 # new_trash <repo>: create and print a fresh trash dir, refusing symlinked or relocated .claude/worktrees.
@@ -54,10 +58,12 @@ bg_delete() {
 # busy_now <repo> <worktree>: fresh check right before a destructive step. Succeeds (busy) when the worktree or one
 # nested in it is locked, contains another registered worktree, or holds a process cwd, or when a check cannot run.
 busy_now() {
-  local r=$1 w=$2 wl cwds
+  local r=$1 w=$2 wl cwds hit
   wl=$(git -C "$r" worktree list --porcelain 2>/dev/null) || return 0
-  awk -v w="$w" '/^worktree /{p=substr($0,10)} (p==w || index(p, w"/")==1) && /^locked/{x=1}
-    /^worktree / && index(p, w"/")==1 {x=1} END{exit !x}' <<< "$wl" && return 0
+  hit=$(printf '%s\n' "$wl" | awk -v w="$w" '/^worktree /{p=substr($0,10)} (p==w || index(p, w"/")==1) && /^locked/{x=1}
+    /^worktree / && index(p, w"/")==1 {x=1} END{if (x) print "busy"}') || return 0
+  [ -z "$hit" ] || return 0
   cwds=$(lsof -d cwd -Fn 2>/dev/null) || return 0
-  sed -n 's/^n//p' <<< "$cwds" | awk -v w="$w" '$0==w || index($0, w"/")==1 {x=1} END{exit !x}'
+  hit=$(printf '%s\n' "$cwds" | sed -n 's/^n//p' | awk -v w="$w" '$0==w || index($0, w"/")==1 {x=1} END{if (x) print "busy"}') || return 0
+  [ -n "$hit" ]
 }

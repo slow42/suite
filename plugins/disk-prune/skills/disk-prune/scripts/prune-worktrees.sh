@@ -8,19 +8,21 @@ set -uo pipefail
 here=$(dirname "$0"); . "$here/lib.sh"
 UNTR_OK=0; [ "${1:-}" = "--untracked-ok" ] && UNTR_OK=1
 paths=$(cat); [ -n "$paths" ] || { echo "nothing to remove"; exit 0; }
-repos=$(while read -r p; do [ -d "$p" ] && repo_of "$p"; done <<< "$paths" | sort -u)
+repos=$(while read -r p; do if [ -d "$p" ]; then repo_of "$p" || :; fi; done <<< "$paths" | sort -u) \
+  || { echo "ABORT: listing repos failed"; exit 1; }
 busy=$(tr '\n' '\0' <<< "$repos" | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
 trashes=(); ok=0
 while read -r p; do
   [ -d "$p" ] || { echo "SKIP missing: $p"; continue; }
   [ "$(worktree_of "$p")" = "$p" ] || { echo "SKIP not a registered .claude worktree root: $p"; continue; }
   r=$(repo_of "$p")
-  grep -qxF "$p" <<< "$busy" && { echo "SKIP in use: $p"; continue; }
+  has_line "$busy" "$p" && { echo "SKIP in use: $p"; continue; }
   st=$(git -C "$p" status --porcelain --untracked-files=normal 2>/dev/null) || { echo "SKIP status failed: $p"; continue; }
   if ! git -C "$p" symbolic-ref -q HEAD >/dev/null && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1)" ]; then
     echo "SKIP detached HEAD not on any ref: $p"; continue; fi
-  if grep -qv '^??' <<< "$st" && [ -n "$st" ]; then echo "SKIP tracked edits: $p"; continue; fi
-  if [ $UNTR_OK = 0 ] && grep -q '^??' <<< "$st"; then echo "SKIP untracked files: $p"; continue; fi
+  tracked=$(printf '%s\n' "$st" | sed -e '/^??/d' -e '/^$/d') || { echo "SKIP status failed: $p"; continue; }
+  [ -z "$tracked" ] || { echo "SKIP tracked edits: $p"; continue; }
+  if [ $UNTR_OK = 0 ] && [[ $'\n'$st == *$'\n??'* ]]; then echo "SKIP untracked files: $p"; continue; fi
   has_submodules "$p" && { echo "SKIP initialized submodules: $p"; continue; }
   busy_now "$r" "$p" && { echo "SKIP in use (re-check): $p"; continue; }
   t=$(new_trash "$r") || { echo "SKIP unsafe trash location: $p"; continue; }

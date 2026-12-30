@@ -6,13 +6,13 @@ DISK=${DISK:-$( [ -d /System/Volumes/Data ] && echo /System/Volumes/Data || echo
 OUT=${1:-$(mktemp -d)}; mkdir -p "$OUT"; ROOT=${REPOS_ROOT:-$HOME/repos}; MINAGE=${MIN_AGE_DAYS:-7}
 df -h "$DISK" | tail -1 | awk '{print "free: "$4" ("$5" used)"}'
 
-# Docker: stopped compose projects, and worktree paths that still have a running stack.
+# Docker: stopped compose projects and volumes.
 docker_state; ds=$?
 if [ $ds = 0 ]; then
-  docker compose ls -a --format json | jq -r '.[] | [.Name, .Status, .ConfigFiles] | @tsv' > "$OUT/stacks.tsv"
-  awk -F'\t' '{s=$2; gsub(/(exited|created|dead)\([0-9]+\)(, )?/,"",s)} s==""' "$OUT/stacks.tsv" > "$OUT/stopped.tsv"
-  awk -F'\t' '{s=$2; gsub(/(exited|created|dead)\([0-9]+\)(, )?/,"",s)} s!=""{print $3}' "$OUT/stacks.tsv" | tr ',' '\n' \
-    | sed -n 's#^\(.*/\.claude/worktrees/[^/]*\)/.*#\1#p' | sort -u > "$OUT/running_wt.txt"
+  docker compose ls -a --format json | jq -r '.[] | [.Name, .Status, .ConfigFiles] | @tsv' > "$OUT/stacks.tsv" \
+    || { echo "listing compose stacks failed" >&2; exit 1; }
+  awk -F'\t' '{s=$2; gsub(/(exited|created|dead)\([0-9]+\)(, )?/,"",s)} s==""' "$OUT/stacks.tsv" > "$OUT/stopped.tsv" \
+    || { echo "writing stopped stacks failed" >&2; exit 1; }
   docker system df --format json > "$OUT/dockerdf.json"; docker system df
   echo "stopped stacks: $(wc -l < "$OUT/stopped.tsv")"
   # One row per stopped stack volume (project, status, volume or - for none or ? if unlisted, size).
@@ -27,21 +27,28 @@ if [ $ds = 0 ]; then
       done <<< "$vols"; fi
   done < "$OUT/stopped.tsv" > "$OUT/stack_volumes.tsv"
   awk -F'\t' '{printf "  %s  %s  volume %s %s\n", $1, $2, $3, $4}' "$OUT/stack_volumes.tsv"
-  # Named volumes no container uses: what --volumes deletes beyond the chosen stacks' own.
-  docker volume ls -q --filter dangling=true > "$OUT/unused_volumes.txt"
+  # Orphaned named volumes, minus any belonging to a listed stack: those are only deleted by that stack's own answer.
+  docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Label "com.docker.compose.project"}}' \
+    | awk -F'\t' 'FILENAME!="-"{stack[$1]=1; next} !($2 in stack){print $1}' "$OUT/stacks.tsv" - > "$OUT/unused_volumes.txt" \
+    || { : > "$OUT/unused_volumes.txt"; echo "listing unused volumes failed; offering none"; }
   echo "unused volumes (already orphaned): $(wc -l < "$OUT/unused_volumes.txt") -> $OUT/unused_volumes.txt"
 else
   echo "docker not running or unreachable; skipping"
   rm -f "$OUT/dockerdf.json"
-  : > "$OUT/running_wt.txt"; : > "$OUT/stopped.tsv"; : > "$OUT/stack_volumes.tsv"; : > "$OUT/unused_volumes.txt"
+  : > "$OUT/stopped.tsv"; : > "$OUT/stack_volumes.tsv"; : > "$OUT/unused_volumes.txt"
 fi
 
-# Worktrees: one git repo per .claude/worktrees dir; repo path kept absolute (basenames collide).
-find "$ROOT" -maxdepth 5 -type d -path '*/.claude/worktrees' -not -path '*/.claude/worktrees/*' \
-  | sed 's#/\.claude/worktrees$##' | while read -r r; do git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && echo "$r"; done > "$OUT/repos.txt"
+# Worktrees: one git repo per .claude/worktrees dir, as a physical absolute path to match git's (basenames collide).
+# -L follows symlinked root and repo dirs; maxdepth bounds loops, and sort -u merges repos reached twice.
+ROOT=$(cd "$ROOT" 2>/dev/null && pwd -P) || ROOT=${REPOS_ROOT:-$HOME/repos}
+find -L "$ROOT" -maxdepth 5 \( -name node_modules -o -name .git \) -prune -o -type d -path '*/.claude/worktrees' -print -prune 2>/dev/null \
+  | sed 's#/\.claude/worktrees$##' | while IFS= read -r r; do
+      [ ! -L "$r/.claude" ] && [ ! -L "$r/.claude/worktrees" ] && git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && (cd "$r" && pwd -P)
+    done | sort -u > "$OUT/repos.txt"
+[ -s "$OUT/repos.txt" ] || echo "no git repos with .claude/worktrees found under $ROOT (set REPOS_ROOT)"
 tr '\n' '\0' < "$OUT/repos.txt" | xargs -0 bash "$(dirname "$0")/inuse.sh" > "$OUT/inuse.txt" \
   || { echo "in-use check failed; refusing to classify worktrees" >&2; exit 1; }
-cat "$OUT/running_wt.txt" >> "$OUT/inuse.txt"; sort -u -o "$OUT/inuse.txt" "$OUT/inuse.txt"
+sort -u -o "$OUT/inuse.txt" "$OUT/inuse.txt" || { echo "writing in-use list failed" >&2; exit 1; }
 
 # PR states per repo in parallel; fork PRs count only when OPEN. OPEN beats MERGED beats CLOSED for reused branch names.
 # openprs.tsv holds every open PR (repo, head branch, head sha) plus a `repo<TAB><TAB>` row when that repo's list is complete.
@@ -53,15 +60,20 @@ while IFS= read -r r; do
       -q '.[] | select((.isCrossRepository|not) or .state=="OPEN") | "'"$r"'\t\(.headRefName)\t\(.state)"' 2>/dev/null > "$PRDIR/all.$i" ) &
   ( open=$(cd "$r" && gh pr list --state open --limit 10000 --json headRefName,headRefOid -q '.[] | [.headRefName, .headRefOid] | @tsv' 2>/dev/null) \
       && [ "$(grep -c . <<< "$open")" -lt 10000 ] \
-      && { printf '%s\t\t\n' "$r"; [ -z "$open" ] || awk -v r="$r" '{print r"\t"$0}' <<< "$open"; } > "$PRDIR/open.$i" ) &
+      && { { [ -z "$open" ] || awk -v r="$r" '{print r"\t"$0}' <<< "$open"; } && printf '%s\t\t\n' "$r"; } > "$PRDIR/open.$i" ) &
 done < "$OUT/repos.txt"; wait
 cat "$PRDIR"/all.* > "$OUT/prs.tsv" 2>/dev/null
-cat "$PRDIR"/open.* > "$OUT/openprs.tsv" 2>/dev/null
+: > "$OUT/openprs.tsv" || exit 1   # a partial copy could keep a repo's complete marker but lose its PRs
+for f in "$PRDIR"/open.*; do
+  [ -e "$f" ] || continue
+  cat "$f" >> "$OUT/openprs.tsv" || { echo "writing open PR list failed" >&2; exit 1; }
+done
 
 stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branch holding HEAD, or -) and born_d
   IFS=$'\t' read -r r p b l <<< "$1"
   if [ ! -d "$p" ]; then return; fi
-  ts=$(git -C "$p" log -1 --format=%ct 2>/dev/null || echo 0); age=$(( ($(date +%s) - ts) / 86400 ))
+  ts=$(git -C "$p" log -1 --no-show-signature --format=%ct 2>/dev/null)
+  case $ts in ''|*[!0-9]*) age=0 ;; *) age=$(( ($(date +%s) - ts) / 86400 )) ;; esac   # unreadable date counts as new
   st=$(git -C "$p" status --porcelain --untracked-files=normal 2>/dev/null) || { printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\t-\t0\n' "$r" "$p" "$b" "$l"; return; }
   if [ "$b" = - ] && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1 2>/dev/null)" ]; then
     printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\t-\t0\n' "$r" "$p" "$b" "$l"; return; fi
@@ -89,7 +101,7 @@ done < "$OUT/repos.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'stat_one "$
 
 # Classify. A: PR merged/closed, or no PR and HEAD already on another branch (finished subagent work) and the worktree is a day old;
 # no tracked edits either way. B: no PR, no tracked edits, older than MINAGE. KEEP otherwise.
-# In use (process cwd inside, lock, running stack), failed git status (-1), or unreachable detached HEAD (-1) always KEEP. Trailing * = has untracked files that removal deletes.
+# In use (process cwd inside, lock, any stack or container), failed git status (-1), or unreachable detached HEAD (-1) always KEEP. Trailing * = has untracked files that removal deletes.
 awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
   FILENAME==ARGV[1] {k=$1"\t"$2; if (!(k in pr) || $3=="OPEN" || ($3=="MERGED" && pr[k]=="CLOSED")) pr[k]=$3; next}
   FILENAME==ARGV[2] {busy[$1]=1; next}

@@ -5,7 +5,8 @@
 set -uo pipefail
 here=$(dirname "$0"); . "$here/lib.sh"
 paths=$(cat); [ -n "$paths" ] || { echo "nothing to strip"; exit 0; }
-repos=$(while read -r d; do [ -e "$d" ] && repo_of "$d"; done <<< "$paths" | sort -u)
+repos=$(while read -r d; do if [ -e "$d" ]; then repo_of "$d" || :; fi; done <<< "$paths" | sort -u) \
+  || { echo "ABORT: listing repos failed"; exit 1; }
 busy=$(tr '\n' '\0' <<< "$repos" | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
 trashes=(); ok=0
 while read -r d; do
@@ -13,7 +14,7 @@ while read -r d; do
   [ -d "$d" ] && [ ! -L "$d" ] || { echo "SKIP not a real dir: $d"; continue; }
   w=$(worktree_of "$d") || { echo "SKIP not inside a registered .claude worktree: $d"; continue; }
   case "$(cd "$d/.." && pwd -P)/" in "$(cd "$w" && pwd -P)/"*) ;; *) echo "SKIP reached through a symlink: $d"; continue;; esac
-  grep -qxF "$w" <<< "$busy" && { echo "SKIP worktree in use: $d"; continue; }
+  has_line "$busy" "$w" && { echo "SKIP worktree in use: $d"; continue; }
   git -C "$w" check-ignore -q "${d#"$w"/}" 2>/dev/null || { echo "SKIP not gitignored: $d"; continue; }
   busy_now "$(repo_of "$w")" "$w" && { echo "SKIP in use (re-check): $d"; continue; }
   t=$(new_trash "$(repo_of "$w")") || { echo "SKIP unsafe trash location: $d"; continue; }
