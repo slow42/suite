@@ -283,12 +283,12 @@ cut -f4 "$OUT/worktrees.tsv" | grep -vxFf "$OUT/inuse.txt" | tr '\n' '\0' | xarg
 awk -F'\t' '{s+=$3} END{printf "deps in idle worktrees: %d dirs %.1f GB -> %s/deps.tsv (worktree, dir, MB)\n", NR, s/1024, "'"$OUT"'"}' "$OUT/deps.tsv"
 [ -s "$OUT/gh_errors.txt" ] && { echo "PR lookup failed (affected candidates are KEEP ERR):"; awk -F'\t' '!seen[$1]++{print "  "$1": "$2}' "$OUT/gh_errors.txt"; }
 # Claude Code and others record a pid in the lock reason; a dead one is reported, never unlocked here.
-command -v ps >/dev/null 2>&1 && while IFS= read -r r; do
+ps -p $$ >/dev/null 2>&1 && while IFS= read -r r; do
   git -C "$r" worktree list --porcelain 2>/dev/null \
     | awk -v d="$r/.claude/worktrees/" '/^worktree /{w=substr($0,10)} /^locked / && index(w,d)==1 && match($0,/pid[ :=]*[0-9]+/){
         n=substr($0,RSTART,RLENGTH); gsub(/[^0-9]/,"",n); print n"\t"w}' \
     | while IFS=$'\t' read -r pid w; do
-        ps -p "$pid" >/dev/null 2>&1 || printf 'stale lock (pid %s gone): %s -- `git -C "%s" worktree unlock "%s"` to make it eligible\n' "$pid" "$w" "$r" "$w"
+        ps -p "$pid" >/dev/null 2>&1 || printf 'stale lock (pid %s gone): %q -- run: git -C %q worktree unlock %q\n' "$pid" "$w" "$r" "$w"
       done
 done < "$OUT/repos.txt"
 [ -s "$OUT/omitted.txt" ] && { echo "not offered (only direct children of a main checkout's .claude/worktrees are prunable):"; sort -u "$OUT/omitted.txt" | sed 's/^/  /'; }
