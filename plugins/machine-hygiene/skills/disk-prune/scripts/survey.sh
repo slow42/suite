@@ -68,18 +68,7 @@ find -L "$ROOT" -maxdepth 5 \( -name node_modules -o -name .git \) -prune -o -ty
       if m=$(repo_of "$r"); then (cd "$m" && pwd -P); else echo "$r (no main checkout with a .git dir)" >> "$OUT/omitted.txt"; fi
     done | sort -u > "$OUT/repos.txt"
 # Trash left by an interrupted or failed background delete.
-while IFS= read -r r; do
-  for t in "$r"/.claude/worktrees/.trash-*; do
-    if [ -d "$t" ] && [ ! -L "$t" ]; then printf '%s\t%s\n' "$t" "$(du -sm "$t" 2>/dev/null | cut -f1)"; fi
-  done
-done < "$OUT/repos.txt" > "$OUT/trash.tsv"
-awk -F'\t' '{s+=$2} END{if (NR) printf "leftover trash dirs: %d, %.1f GB -> %s (path, MB)\n", NR, s/1024, f}' f="$OUT/trash.tsv" "$OUT/trash.tsv"
-log=$TRASH_LOG
-if [ -s "$OUT/trash.tsv" ] && [ -f "$log" ] && [ ! -L "$log" ]; then
-  # Only rm errors about the leftover trash dirs, control characters stripped.
-  errs=$(cut -f1 "$OUT/trash.tsv" | grep -F -f - "$log" | grep '^rm: ' | tr -d '\000-\010\013-\037\177' | tail -3)
-  [ -n "$errs" ] && { echo "delete errors from $log:"; printf '%s\n' "$errs"; }
-fi
+bash "$(dirname "$0")/trash-report.sh" "$OUT" || exit 1
 [ -s "$OUT/repos.txt" ] || echo "no git repos with .claude/worktrees found under $ROOT (set REPOS_ROOT)"
 tr '\n' '\0' < "$OUT/repos.txt" | xargs -0 bash "$(dirname "$0")/inuse.sh" > "$OUT/inuse.txt" \
   || { echo "in-use check failed; refusing to classify worktrees" >&2; exit 1; }
@@ -94,9 +83,12 @@ gh_failed() {
   local msg; msg=$(sed -n '/./{p;q;}' "$2" 2>/dev/null | tr -d '\000-\037\177')
   printf '%s\t%s\n' "$1" "${msg:-gh exited non-zero without a message}" >> "$OUT/gh_errors.txt"
 }
+# no_remote <repo>: true only when git positively reports none.
+no_remote() { local x; x=$(git -C "$1" remote 2>/dev/null) && [ -z "$x" ]; }
 i=0
 while IFS= read -r r; do
   i=$((i+1))
+  if no_remote "$r"; then printf '%s\t\t\n' "$r" > "$PRDIR/open.$i"; continue; fi   # no remote: no PRs, a complete empty list
   ( cd "$r" && gh pr list --state all --limit 1000 --json headRefName,headRefOid,state,isCrossRepository \
       -q '.[] | select((.isCrossRepository|not) or .state=="OPEN") | "'"$r"'\t\(.headRefName)\t\(.state)\t\(.headRefOid)"' 2> "$PRDIR/err.all.$i" > "$PRDIR/all.$i" || gh_failed "$r" "$PRDIR/err.all.$i" ) &
   ( if ! open=$(cd "$r" && gh pr list --state open --limit 10000 --json headRefName,headRefOid -q '.[] | [.headRefName, .headRefOid] | @tsv' 2> "$PRDIR/err.open.$i"); then
@@ -157,18 +149,24 @@ done < "$OUT/repos.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'stat_one "$
 # covers <worktree> <sha>: HEAD is the PR head or behind it; false when the sha is not present locally.
 covers() { git -C "$1" merge-base --is-ancestor HEAD "$2" 2>/dev/null; }
 
+# unfetched <worktree> <sha>: the commit is not here, so whether it holds HEAD is unknown.
+unfetched() { ! git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null; }
+
 # PR states that apply to each worktree (path, state): a merged/closed PR of a reused branch name counts only if it covers HEAD.
 awk -F'\t' -v OFS='\t' '
   FILENAME==ARGV[1] {h[$1"\t"$2]=h[$1"\t"$2] $3" "($4==""?"-":$4)" "; next}
   ($1"\t"$3) in h {n=split(h[$1"\t"$3],a," "); for (i=1;i<n;i+=2) print a[i], a[i+1], $2}' "$OUT/prs.tsv" "$OUT/wt_raw.tsv" \
   | while IFS=$'\t' read -r s oid p; do
-      [ "$s" = OPEN ] || covers "$p" "$oid" || continue
+      [ "$s" = OPEN ] || covers "$p" "$oid" || { [ "$s" = MERGED ] && unfetched "$p" "$oid" && printf '%s\n' "$p"; continue; }
       printf '%s\t%s\n' "$p" "$s"
-    done > "$OUT/wt_prs.tsv"
+    done > "$OUT/wt_found.tsv"
+# Rows with a tab are PR states; bare paths are merged PRs whose head is not fetched.
+awk -F'\t' 'NF==2' "$OUT/wt_found.tsv" > "$OUT/wt_prs.tsv"
+awk -F'\t' 'NF==1' "$OUT/wt_found.tsv" > "$OUT/unfetched.txt"
 
 # Classify. A: PR merged/closed with HEAD in it, or no PR and HEAD already on another branch (finished subagent work) and the worktree is a day old;
 # no tracked edits either way. B: no PR, no tracked edits, older than MINAGE and the worktree a day old. KEEP otherwise.
-# verify() later moves noPR candidates already on a base branch to U (unstarted).
+# verify() later moves noPR candidates with no commits of their own (never moved, or on a base branch) to U (unstarted).
 # In use (process cwd inside, lock, any stack or container), failed git status (-1), or unreachable detached HEAD (-1) always KEEP. Trailing * = has untracked files that removal deletes.
 awk -F'\t' -v OFS='\t' -v min="$MINAGE" '
   FILENAME==ARGV[1] {if (!($1 in pr) || $2=="OPEN" || ($2=="MERGED" && pr[$1]=="CLOSED")) pr[$1]=$2; next}
@@ -202,6 +200,16 @@ on_base() {
   return 1
 }
 
+# never_moved <worktree> <branch or ->: its branch (HEAD if detached) has only ever pointed at the current commit, so
+# nothing was committed here, whatever it was cut from. An expired or missing reflog counts as never moved.
+never_moved() {
+  local ref=HEAD head log
+  [ "$2" = - ] || ref=refs/heads/$2
+  head=$(git -C "$1" rev-parse HEAD 2>/dev/null) || return 1
+  log=$(git -C "$1" log -g --no-show-signature --format=%H "$ref" -- 2>/dev/null) || return 1
+  [ -z "$(printf '%s\n' "$log" | grep -vx -e "$head" -e '')" ]
+}
+
 # open_pr <repo> <worktree> <branch>: 0 an open PR covers it (by its branch, upstream, a ref at HEAD, or head sha),
 # 1 none, 2 cannot tell. Covers pushes such as HEAD:other-name. Refs merely containing HEAD never name it, or every PR
 # branch cut from main would cover the worktrees behind it; base branches are never inferred as its name either.
@@ -225,11 +233,12 @@ verify() {
   [ -n "$1" ] || return 0   # GNU xargs runs once on empty input
   IFS=$'\t' read -r t s r p b rest < <(printf '%s\n' "$1")
   IFS=$'\t' read -ra f < <(printf '%s\n' "$1")
+  local unf=0; grep -qxF -e "$p" "$OUT/unfetched.txt" && unf=1
   if [ "$t" != KEEP ]; then
     open_pr "$r" "$p" "$b"
     case $? in 0) t=KEEP; s=OPEN ;; 1) ;; *) t=KEEP; s=ERR ;; esac
   fi
-  if [[ $t != KEEP && ( $t == B* || $s == on:* ) ]]; then
+  if [[ $t != KEEP && ( $t == B* || $s == on:* ) ]] && ! no_remote "$r"; then
     prs=$(cd "$r" && gh pr list --head "$b" --state all --json state,isCrossRepository,headRefOid \
       -q '.[] | select(.state=="OPEN" or (.isCrossRepository|not)) | [.state, .headRefOid] | @tsv' 2> "$OUT/gh_err.$$") \
       || { gh_failed "$r" "$OUT/gh_err.$$"; prs=ERR; }
@@ -239,19 +248,21 @@ verify() {
       case $state in
         '') ;;
         OPEN) st=OPEN; break ;;
-        MERGED|CLOSED) covers "$p" "$oid" && { [ "$st" = MERGED ] || st=$state; } ;;
+        MERGED|CLOSED) if covers "$p" "$oid"; then [ "$st" = MERGED ] || st=$state
+          elif [ "$state" = MERGED ] && unfetched "$p" "$oid"; then unf=1; fi ;;
         *) st=ERR; break ;;
       esac
     done < <(printf '%s\n' "$prs")
     case $st in MERGED|CLOSED) t=A${t#[AB]}; s=$st;; '') ;; *) t=KEEP; s=$st;; esac
   fi
   # noPR here means tier B, e.g. a checkout of a base branch itself.
-  [[ $t != KEEP && ( $s == on:* || $s == noPR ) ]] && on_base "$r" "$p" && { t=U${t#[AB]}; s=unstarted; }
+  [[ $t != KEEP && ( $s == on:* || $s == noPR ) ]] && { never_moved "$p" "$b" || on_base "$r" "$p"; } && { t=U${t#[AB]}; s=unstarted; }
+  [ "$s" = noPR ] && [ $unf = 1 ] && s=pr-head-unfetched
   [ "$t" != KEEP ] && sz=$(du -sm "$p" 2>/dev/null | cut -f1) || sz=0
   f[0]=$t; f[1]=$s; f[9]=$sz
   (IFS=$'\t'; echo "${f[*]}")
 }
-export OUT; export -f verify open_pr covers base_branches on_base has_line gh_failed
+export OUT; export -f verify open_pr covers base_branches on_base has_line gh_failed never_moved no_remote unfetched
 tr '\n' '\0' < "$OUT/classified.tsv" | xargs -0 -n1 -P 16 bash -c 'verify "$1"' _ \
   | sort -t$'\t' -k1,1 -k10,10nr > "$OUT/worktrees.tsv"
 echo "cols: tier pr repo path branch age_d tracked_dirty untracked local_only_commits MB(candidates only) locked on_ref born_d"
@@ -271,5 +282,14 @@ export -f deps_one deps_expr
 cut -f4 "$OUT/worktrees.tsv" | grep -vxFf "$OUT/inuse.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'deps_one "$1"' _ > "$OUT/deps.tsv"
 awk -F'\t' '{s+=$3} END{printf "deps in idle worktrees: %d dirs %.1f GB -> %s/deps.tsv (worktree, dir, MB)\n", NR, s/1024, "'"$OUT"'"}' "$OUT/deps.tsv"
 [ -s "$OUT/gh_errors.txt" ] && { echo "PR lookup failed (affected candidates are KEEP ERR):"; awk -F'\t' '!seen[$1]++{print "  "$1": "$2}' "$OUT/gh_errors.txt"; }
+# Claude Code and others record a pid in the lock reason; a dead one is reported, never unlocked here.
+command -v ps >/dev/null 2>&1 && while IFS= read -r r; do
+  git -C "$r" worktree list --porcelain 2>/dev/null \
+    | awk -v d="$r/.claude/worktrees/" '/^worktree /{w=substr($0,10)} /^locked / && index(w,d)==1 && match($0,/pid[ :=]*[0-9]+/){
+        n=substr($0,RSTART,RLENGTH); gsub(/[^0-9]/,"",n); print n"\t"w}' \
+    | while IFS=$'\t' read -r pid w; do
+        ps -p "$pid" >/dev/null 2>&1 || printf 'stale lock (pid %s gone): %s -- `git -C "%s" worktree unlock "%s"` to make it eligible\n' "$pid" "$w" "$r" "$w"
+      done
+done < "$OUT/repos.txt"
 [ -s "$OUT/omitted.txt" ] && { echo "not offered (only direct children of a main checkout's .claude/worktrees are prunable):"; sort -u "$OUT/omitted.txt" | sed 's/^/  /'; }
 echo "out: $OUT"

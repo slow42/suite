@@ -23,9 +23,9 @@ bars() {
 case ${1:-} in
 plan)
   d=$2; echo "Reclaimable by option (GB; tier * = has untracked files):"
-  # Docker sizes like "1.5GB (40%)" or "?" to GB.
+  # Docker sizes like "1.5GB (40%)" or "?" are decimal; convert to GiB, the unit of the du-based rows.
   gb='function gb(s, u,x){sub(/ .*/,"",s); u=s; gsub(/[0-9.]/,"",u); x=s+0
-    return (u=="TB")?x*1024:(u=="GB")?x:(u=="MB")?x/1024:(u=="kB"||u=="KB")?x/1048576:x/1073741824}'
+    x*=(u=="TB")?1e12:(u=="GB")?1e9:(u=="MB")?1e6:(u=="kB"||u=="KB")?1e3:1; return x/1073741824}'
   {
     # Volumes are charted from the survey's list: Docker's total includes ones the unused-volumes option never deletes.
     [ -s "$d/dockerdf.json" ] && jq -r 'select(.Type != "Containers" and .Type != "Local Volumes") | [.Type, .Reclaimable] | @tsv' "$d/dockerdf.json" \
