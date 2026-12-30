@@ -48,11 +48,15 @@ new_trash() {
   mktemp -d "$r/.claude/worktrees/.trash-XXXXXX"
 }
 
-# bg_delete <trash dir>...: delete in detached jobs so callers return at once; failures go to .trash.log beside the dir.
+# Delete-error log, kept in a user-owned state dir rather than the repo tree.
+TRASH_LOG=${XDG_STATE_HOME:-$HOME/.local/state}/disk-prune/trash.log
+
+# bg_delete <trash dir>...: delete in detached jobs so callers return at once; failures are appended to $TRASH_LOG.
 bg_delete() {
-  local x; for x in "$@"; do
+  local x; mkdir -p "$(dirname "$TRASH_LOG")" 2>/dev/null
+  for x in "$@"; do
     [ -n "$x" ] || continue
-    nohup sh -c 'e=$(rm -rf -- "$1" 2>&1) || printf "%s\n" "$e" >> "$2"' _ "$x" "$(dirname "$x")/.trash.log" >/dev/null 2>&1 &
+    nohup sh -c 'e=$(rm -rf -- "$1" 2>&1) || { [ -L "$2" ] || printf "%s\n" "$e" >> "$2"; }' _ "$x" "$TRASH_LOG" >/dev/null 2>&1 &
   done
   return 0
 }

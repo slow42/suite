@@ -55,10 +55,12 @@ while IFS= read -r r; do
   done
 done < "$OUT/repos.txt" > "$OUT/trash.tsv"
 awk -F'\t' '{s+=$2} END{if (NR) printf "leftover trash dirs: %d, %.1f GB -> %s (path, MB)\n", NR, s/1024, f}' f="$OUT/trash.tsv" "$OUT/trash.tsv"
-while IFS= read -r r; do
-  log=$r/.claude/worktrees/.trash.log
-  if [ -s "$log" ] && grep -qF "$r/.claude/worktrees/.trash-" "$OUT/trash.tsv"; then echo "delete errors ($log):"; tail -3 "$log"; fi
-done < "$OUT/repos.txt"
+log=$TRASH_LOG
+if [ -s "$OUT/trash.tsv" ] && [ -f "$log" ] && [ ! -L "$log" ]; then
+  # Only rm errors about the leftover trash dirs, control characters stripped.
+  errs=$(cut -f1 "$OUT/trash.tsv" | grep -F -f - "$log" | grep '^rm: ' | tr -d '\000-\010\013-\037\177' | tail -3)
+  [ -n "$errs" ] && { echo "delete errors from $log:"; printf '%s\n' "$errs"; }
+fi
 [ -s "$OUT/repos.txt" ] || echo "no git repos with .claude/worktrees found under $ROOT (set REPOS_ROOT)"
 tr '\n' '\0' < "$OUT/repos.txt" | xargs -0 bash "$(dirname "$0")/inuse.sh" > "$OUT/inuse.txt" \
   || { echo "in-use check failed; refusing to classify worktrees" >&2; exit 1; }

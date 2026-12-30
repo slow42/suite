@@ -20,7 +20,7 @@ Tiers (branches are always kept, so committed work survives every tier):
 
 Only direct children of a main checkout's `.claude/worktrees` are listed; nested or slash-named ones are printed as "not offered" for the user to handle by hand.
 
-Leftover trash: `$D/trash.tsv` (path, MB) lists `.trash-*` dirs an earlier background delete did not finish (killed, or root-owned files from bind mounts), with errors from `.claude/worktrees/.trash.log`.
+Leftover trash: `$D/trash.tsv` (path, MB) lists `.trash-*` dirs an earlier background delete did not finish (killed, or root-owned files from bind mounts), with errors from `${XDG_STATE_HOME:-~/.local/state}/disk-prune/trash.log`.
 
 Deps: `$D/deps.tsv` lists gitignored `node_modules`, `.venv`, `venv`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.next` and `.turbo` dirs in every idle worktree, KEEP rows included (worktree, dir, MB). Stripping them keeps code, commits and untracked files; the user reinstalls deps before working there again. Deps are usually most of a worktree's size.
 
