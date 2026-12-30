@@ -61,12 +61,17 @@ def tracks_deps(files: list[str]) -> bool:
 def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
     """Split a shell command into (kind, dir) steps, following `cd` and restoring the dir after a `( … )` subshell.
     kind is npm-ci, npm-install, pip, venv, cd or other. None when it can't be tokenised (the hook then does nothing)."""
-    try:
-        lex = shlex.shlex(cmd.replace("\\\n", " ").replace("\n", f" {NL} "), posix=True, punctuation_chars=";&|()<>")
+    def tokenise(text: str) -> list[str]:
+        lex = shlex.shlex(text.replace("\\\n", " ").replace("\n", f" {NL} "), posix=True, punctuation_chars=";&|()<>")
         lex.whitespace_split, lex.commenters = True, ""
-        tokens = list(lex)
+        return list(lex)
+    try:
+        tokens = tokenise(cmd)
     except ValueError:
-        return None
+        try:  # an apostrophe in a comment ("# don't …") unbalances quotes: retry without comments
+            tokens = tokenise(re.sub(r"(^|[ \t])#[^\n]*", r"\1", cmd, flags=re.M))
+        except ValueError:
+            return None
     out, cur, here, stack, comment, skip = [], [], cwd, [], False, False
     for tok in tokens + [NL]:
         if tok == NL:
@@ -345,10 +350,26 @@ def npm_quiet(nm: Path, hidden: Path) -> tuple | None:
     return h, hidden.stat().st_size, sorted(tops)
 
 
-def clone_npm(new: Path, files: list[str], pool) -> list[str]:
+def disk_patches(base: Path) -> dict[str, bytes] | None:
+    """patch-package patches actually on disk (tracked or not): name -> bytes."""
+    pd = base / "patches"
+    try:
+        return {e.name: Path(e.path).read_bytes() for e in os.scandir(pd) if e.is_file()} if pd.is_dir() else {}
+    except OSError:
+        return None
+
+
+def clone_npm(new: Path, rels: list[Path], files: list[str], pool) -> list[str]:
+    """Clone node_modules for the npm projects the install dirs (rels, relative to new) belong to."""
     cloned = []
     for lock, lock_dir, spec, _ in npm_groups(files):
+        # Only the project an install runs in (or a workspace below it); other lockfiles aren't touched by it.
+        if not any(lock_dir == "" or str(r) == lock_dir or str(r).startswith(lock_dir + "/") for r in rels):
+            continue
         base_new = new / lock_dir if lock_dir else new
+        # Once the project's own node_modules exists, leave it to npm: later installs mustn't rescan donors.
+        if os.path.lexists(base_new / "node_modules"):
+            continue
         targets = workspace_targets(base_new, Path(lock).name, lock_dir) or []
         missing = [t for t in targets if not os.path.lexists(new / t)]
         if not missing:
@@ -358,6 +379,10 @@ def clone_npm(new: Path, files: list[str], pool) -> list[str]:
             # Cheap lockfile check first; then the donor's own spec set must be exactly ours (an extra patch there
             # means a differently patched install).
             if not same_bytes(d, new, [lock]) or sorted(npm_spec_of(d_files, lock)) != spec or not same_bytes(d, new, spec):
+                continue
+            # An applied but uncommitted patch in the donor is invisible to git: compare the patches dirs on disk.
+            dp = disk_patches(base)
+            if dp is None or dp != disk_patches(base_new):
                 continue
             hidden = base / "node_modules" / ".package-lock.json"
             # The install must postdate every spec file (a pull without reinstall), match the lockfile and be finished.
@@ -395,14 +420,17 @@ def venv_prefix(venv: Path) -> Path | None:
     return None
 
 
-def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path) -> bool:
+def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path, foreign: set[str]) -> bool:
     """In the staged clone at venv, point scripts, .pth files, editable-install redirectors and kernel specs at
     final (the venv's real destination), replacing the donor checkout root (olds) with new_root. False if any old path
-    remains or an editable path is missing from the new worktree."""
+    remains, a path points into another checkout (foreign), a python shebang points outside final, or an editable
+    path is missing or empty in the new worktree."""
     new_b, mask = str(new_root).encode(), b"\0WTDEPS\0"
     alts = b"|".join(re.escape(o.encode()) for o in sorted(olds, key=len, reverse=True))
     pat = re.compile(rb"(?:" + alts + rb")(?=[/'\"\s:;,]|$)", re.M)
     new_pat = re.compile(re.escape(new_b) + rb"(?=[/'\"\s:;,]|$)", re.M)
+    others = b"|".join(re.escape(o.encode()) for o in sorted(foreign, key=len, reverse=True))
+    foreign_pat = re.compile(rb"(?:" + others + rb")(?=[/'\"\s:;,]|$)", re.M) if others else None
     files = [venv / "pyvenv.cfg", *(venv / "bin").iterdir(), *venv.glob("share/jupyter/kernels/*/kernel.json"),
              *(p for p in venv.glob("etc/**/*") if p.is_file() and p.stat().st_size < 1 << 20)]
     for sp in venv.glob("lib/python*/site-packages"):
@@ -425,13 +453,24 @@ def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path) -> boo
             data = f.read_bytes()
             if pat.search(new_pat.sub(mask, data)):
                 return False
+        if foreign_pat and foreign_pat.search(new_pat.sub(mask, data)):
+            return False  # e.g. a .pth or editable install pointing into the main checkout or a third worktree
+        first = data.split(b"\n", 1)[0]
+        if f.parent.name == "bin" and first.startswith(b"#!/") and b"python" in first and not first.startswith(b"#!/usr/bin/env ") \
+                and not first.startswith(b"#!" + str(final).encode() + b"/"):
+            return False  # a script bound to another environment's interpreter
         # Editable installs and .pth entries must point at paths that exist in the new worktree (an uninitialised
         # submodule or an untracked build dir in the donor would leave imports broken while pip reports them installed).
         if f.suffix in (".pth", ".egg-link") or f.name.startswith("__editable__"):
             for m in re.finditer(re.escape(new_b) + rb"/[^\s'\"\0]*", data):
                 p = m.group().decode(errors="replace")
-                if not p.startswith(str(final) + "/") and p != str(final) and not os.path.exists(p) \
-                        and not os.path.exists(p + ".py"):  # flat-layout finders map a module to its path minus .py
+                if p.startswith(str(final) + "/") or p == str(final):
+                    continue
+                # Flat-layout finders map a module to its path minus .py; an uninitialised submodule is an empty dir.
+                if os.path.isdir(p):
+                    if not any(os.scandir(p)):
+                        return False
+                elif not os.path.exists(p) and not os.path.exists(p + ".py"):
                     return False
     return True
 
@@ -444,7 +483,7 @@ def site_snapshot(venv: Path):
         return None
 
 
-def clone_venv(new: Path, rel: Path, files: list[str], pool) -> bool:
+def clone_venv(new: Path, root: Path, rel: Path, files: list[str], pool) -> bool:
     """Clone a donor's venv for an install run in new/rel: the nearest .venv/venv at rel or above it."""
     spec = sorted(f for f in files if PY_SPEC.search(f) and "node_modules/" not in f)
     levels = [rel, *rel.parents]
@@ -461,6 +500,9 @@ def clone_venv(new: Path, rel: Path, files: list[str], pool) -> bool:
         # requirement files for other images whose pins conflict with the dev venv.)
         if not sites or max(sp.stat().st_mtime for sp in sites) < newest_mtime(d, spec):
             continue
+        # An empty or aborted venv holds nothing beyond pip/setuptools.
+        if not any(not re.match(r"(pip|setuptools|wheel)-", di.name) for sp in sites for di in sp.glob("*.dist-info")):
+            continue
         olds = {str(d), str(d.resolve())}
         prefix, vrel = venv_prefix(venv), str(venv.relative_to(d))
         # The checkout root the venv was created under, if it was moved since (prefix minus its relative path).
@@ -472,7 +514,8 @@ def clone_venv(new: Path, rel: Path, files: list[str], pool) -> bool:
 
         def finish(tmp: Path) -> bool:
             # A concurrent pip/uv run in the donor would leave a half-written package in the copy.
-            return before is not None and site_snapshot(venv) == before and rewrite_venv(tmp, olds, dst, new)
+            foreign = {str(x) for w in [root, *worktree_paths(root)] for x in (w, w.resolve())} - olds - {str(new)}
+            return before is not None and site_snapshot(venv) == before and rewrite_venv(tmp, olds, dst, new, foreign)
         if clone_into(venv, dst, d, new, finish=finish):
             log(f"cloned {venv.relative_to(d)} from {d}")
             return True
@@ -503,10 +546,10 @@ def main() -> int:
         files = tracked(new)
         kinds = {k for k, _ in acts}
         if "npm-install" in kinds:
-            clone_npm(new, files, pool)
+            clone_npm(new, [d.resolve().relative_to(new) for k, d in acts if k == "npm-install"], files, pool)
         if "pip" in kinds and "venv" not in kinds:  # a command that creates the venv itself must get an empty slot
             for k, d in acts:
-                if k == "pip" and clone_venv(new, d.resolve().relative_to(new), files, pool):
+                if k == "pip" and clone_venv(new, root, d.resolve().relative_to(new), files, pool):
                     break
     return 0
 
