@@ -16,18 +16,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-ALLOW_CI = "WORKTREE_DEPS_ALLOW_CI"
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
 PY_SPEC = re.compile(
-    r"(^|/)(requirements[^/]*\.(txt|in)|constraints[^/]*\.txt|pyproject\.toml|setup\.py|setup\.cfg|uv\.lock|poetry\.lock|Pipfile\.lock|pdm\.lock|\.python-version)$"
+    r"(^|/)([^/]*requirements[^/]*\.(txt|in)|[^/]*constraints[^/]*\.txt|pyproject\.toml|setup\.py|setup\.cfg|uv\.lock|poetry\.lock|Pipfile\.lock|pdm\.lock|\.python-version)$"
     r"|(^|/)requirements/[^/]+\.(txt|in)$"
 )
 VENV_NAMES = (".venv", "venv")
 DEP_DIRS = {"node_modules", ".venv", "venv"}
-STATE = "worktree-deps-clones"  # in the worktree's git dir, out of reach of tracked content
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-QUIET_CI_FLAGS = {"--no-audit", "--no-fund", "--silent", "--quiet", "-s", "-q", "--prefer-offline", "--no-progress"}
 NODE_VERSION_FILES = (".nvmrc", ".node-version")
+NL = "\x01"  # stands in for an unquoted newline while tokenising
+NOT_PROJECT = {"-g", "--global", "--location=global", "--user", "--target", "-t", "--prefix", "--root", "--system"}
 
 
 def log(msg: str) -> None:
@@ -55,67 +54,95 @@ def tracks_deps(files: list[str]) -> bool:
 
 # ---- command parsing -------------------------------------------------------------------------------------------------
 
-def steps(cmd: str, cwd: Path) -> list[tuple[str, Path, dict]] | None:
-    """Split a shell command into (kind, dir, env) steps, following `cd`. kind is npm-ci, npm-ci-args, npm-install,
-    pip, venv, cd or other. None when the command can't be tokenised, in which case the hook does nothing."""
-    # Newlines separate commands (inside quotes the ';' stays literal text); redirections are not arguments.
-    cmd = cmd.replace("\\\n", " ").replace("\n", " ; ")
-    cmd = re.sub(r"\d*>&\d*-?|&>>?\s*[^\s;&|()]+|\d*(?:>>?|<)\s*[^\s;&|()]+", " ", cmd)
+def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
+    """Split a shell command into (kind, dir) steps, following `cd` and restoring the dir after a `( … )` subshell.
+    kind is npm-ci, npm-install, pip, venv, cd or other. None when it can't be tokenised (the hook then does nothing)."""
     try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()")
-        lex.whitespace_split = True
+        lex = shlex.shlex(cmd.replace("\\\n", " ").replace("\n", f" {NL} "), posix=True, punctuation_chars=";&|()<>")
+        lex.whitespace_split, lex.commenters = True, ""
         tokens = list(lex)
     except ValueError:
         return None
-    out, cur, here = [], [], cwd
-    for tok in tokens + [";"]:
-        if tok and set(tok) <= set(";&|()"):
+    out, cur, here, stack, comment, skip = [], [], cwd, [], False, False
+    for tok in tokens + [NL]:
+        if tok == NL:
+            comment = False
+        if comment:
+            continue
+        if skip:
+            skip = False
+            continue
+        if tok.startswith("#") and not cur:
+            comment = True
+            continue
+        if tok and set(tok) <= set("<>&") and ("<" in tok or ">" in tok):
+            # Redirection: drop an fd number before it and the target after it (2>&1, &> log, > /dev/null).
+            if cur and cur[-1].isdigit():
+                cur.pop()
+            skip = True
+            continue
+        if tok == NL or (tok and set(tok) <= set(";&|()")):
             if cur:
-                kind, here, env = classify(cur, here)
-                out.append((kind, here, env))
+                kind, here = classify(cur, here)
+                out.append((kind, here))
+            cur = []
+            for ch in tok:  # shlex joins adjacent punctuation, e.g. ");" or "&&("
+                if ch == "(":
+                    stack.append(here)
+                elif ch == ")" and stack:
+                    here = stack.pop()
+        elif tok.startswith("#"):
+            comment = True
+            if cur:
+                kind, here = classify(cur, here)
+                out.append((kind, here))
             cur = []
         else:
             cur.append(tok)
     return out
 
 
-def classify(argv: list[str], here: Path) -> tuple[str, Path, dict]:
-    env = {}
+def classify(argv: list[str], here: Path) -> tuple[str, Path]:
     while argv and ENV_ASSIGN.match(argv[0]):
-        k, v = argv[0].split("=", 1)
-        env[k], argv = v, argv[1:]
+        argv = argv[1:]
     if not argv:
-        return "other", here, env
+        return "other", here
     prog, rest = Path(argv[0]).name, argv[1:]
     if prog == "cd":
         p = Path(os.path.expanduser(rest[0])) if rest else Path.home()
-        return "cd", (p if p.is_absolute() else here / p), env
+        return "cd", (p if p.is_absolute() else here / p)
+    if NOT_PROJECT & {a.split("=", 1)[0] if a.startswith("--prefix") else a for a in rest}:
+        return "other", here  # global, user or elsewhere-targeted installs don't use the project's deps
     if prog == "npm" and rest:
         sub = next((a for a in rest if not a.startswith("-")), "")
         if sub in ("ci", "clean-install"):
-            extra = [a for a in rest if a not in (sub,) and a not in QUIET_CI_FLAGS and not a.startswith("--loglevel")]
-            return ("npm-ci" if not extra else "npm-ci-args"), here, env
+            return "npm-ci", here
         if sub in ("install", "i", "add"):
-            return "npm-install", here, env
+            return "npm-install", here
     if prog in ("pip", "pip3") and "install" in rest:
-        return "pip", here, env
+        return "pip", here
     if prog == "virtualenv":
-        return "venv", here, env
+        return "venv", here
     if prog == "uv" and rest:
         if rest[0] == "venv":
-            return "venv", here, env
+            return "venv", here
         if rest[0] in ("sync",) or rest[:2] == ["pip", "install"]:
-            return "pip", here, env
+            return "pip", here
     if re.fullmatch(r"python3?(\.\d+)?", prog) and "-m" in rest:
         mod = rest[rest.index("-m") + 1:rest.index("-m") + 2]
         if mod == ["venv"]:
-            return "venv", here, env
+            return "venv", here
         if mod == ["pip"] and "install" in rest:
-            return "pip", here, env
-    return "other", here, env
+            return "pip", here
+    return "other", here
 
 
 # ---- worktrees and donors --------------------------------------------------------------------------------------------
+
+def worktree_paths(root: Path) -> list[Path]:
+    # Line-based porcelain: -z needs git 2.36+.
+    return [Path(x[9:]) for x in (git(["worktree", "list", "--porcelain"], root) or "").splitlines() if x.startswith("worktree ")]
+
 
 def worktree_of(d: Path) -> tuple[Path, Path] | None:
     """(worktree root, main checkout root) when d is inside a registered <repo>/.claude/worktrees/<name>, else None."""
@@ -130,16 +157,14 @@ def worktree_of(d: Path) -> tuple[Path, Path] | None:
     root = common_p.parent
     if top_p.parent != root / ".claude" / "worktrees":
         return None
-    listing = git(["worktree", "list", "--porcelain", "-z"], root) or ""
-    registered = {Path(x[9:]).resolve() for x in listing.split("\0") if x.startswith("worktree ")}
+    registered = {p.resolve() for p in worktree_paths(root)}
     return (top_p, root) if top_p in registered else None
 
 
 def donors(root: Path, new: Path) -> list[tuple[Path, list[str]]]:
     """Main checkout first, then registered sibling worktrees newest first, with their tracked files; never one that
     commits dependency dirs."""
-    listing = git(["worktree", "list", "--porcelain", "-z"], root) or ""
-    paths = [Path(x[9:]) for x in listing.split("\0") if x.startswith("worktree ")]
+    paths = worktree_paths(root)
     sibs = [p for p in paths if p.parent == root / ".claude" / "worktrees" and p.resolve() != new and p.is_dir() and not p.is_symlink()]
     out = []
     for d in [root] + sorted(sibs, key=lambda p: p.stat().st_mtime, reverse=True):
@@ -156,10 +181,11 @@ def same_bytes(a: Path, b: Path, rels: list[str]) -> bool:
         return False
 
 
-def newest_mtime(base: Path, rels: list[str]) -> float:
-    """Newest mtime of the spec files, plus their patches/ and requirements/ dirs, where deleting a file (a removed
-    patch) bumps the dir. Other dirs change mtime for unrelated reasons, so they are left out."""
+def newest_mtime(base: Path, rels: list[str], dirs: tuple[str, ...] = ()) -> float:
+    """Newest mtime of the spec files, their patches/ and requirements/ dirs and the given dirs: deleting a file (a
+    removed patch) bumps its dir, and git removing an emptied patches/ bumps that dir's parent."""
     paths = {base / r for r in rels} | {(base / r).parent for r in rels if Path(r).parent.name in ("patches", "requirements")}
+    paths |= {base / x if x else base for x in dirs}
     try:
         return max(p.stat().st_mtime for p in paths)
     except OSError:
@@ -265,7 +291,7 @@ def npm_spec_of(files: list[str], lock: str) -> list[str]:
     return next((g[2] for g in npm_groups(files) if g[0] == lock), [])
 
 
-def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[tuple[str, int]]:
+def clone_npm(new: Path, files: list[str], pool) -> list[str]:
     cloned = []
     for lock, lock_dir, spec, targets in npm_groups(files):
         missing = [t for t in targets if not os.path.lexists(new / t)]
@@ -280,7 +306,7 @@ def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[tuple[str, 
             hidden = base / "node_modules" / ".package-lock.json"
             # The install must postdate every spec file (a pull without reinstall, a removed patch) and match the lockfile.
             try:
-                if hidden.stat().st_mtime < newest_mtime(d, spec) or not npm_tree_current(base, Path(lock).name):
+                if hidden.stat().st_mtime < newest_mtime(d, spec, (lock_dir,)) or not npm_tree_current(base, Path(lock).name):
                     continue
             except OSError:
                 continue
@@ -289,7 +315,7 @@ def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[tuple[str, 
             except OSError:
                 continue
 
-            def unchanged(tmp: Path, d=d, t_rel=None) -> bool:
+            def unchanged(_tmp: Path) -> bool:
                 # Recheck the donor after the copy: a concurrent install there would leave a mixed tree.
                 try:
                     return (hidden.read_bytes(), hidden.stat().st_mtime) == before
@@ -297,7 +323,7 @@ def clone_npm(new: Path, root: Path, files: list[str], pool) -> list[tuple[str, 
                     return False
             got = [t for t in missing if (d / t).is_dir() and clone_into(d / t, new / t, d, new, finish=unchanged)]
             if got:
-                cloned += [(t, (new / t).stat().st_ino) for t in got]
+                cloned += got
                 log(f"cloned {', '.join(got)} from {d}")
             break
     return cloned
@@ -320,10 +346,10 @@ def venv_prefix(venv: Path) -> Path | None:
     return None
 
 
-def rewrite_venv(venv: Path, olds: set[str], final: Path) -> bool:
+def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path) -> bool:
     """In the staged clone at venv, point scripts, .pth files and editable-install redirectors at final (the venv's
-    real destination). False if any old path remains or a python shebang points outside final."""
-    new_b, mask = str(final.parent).encode(), b"\0WTDEPS\0"
+    real destination), replacing the donor checkout root (olds) with new_root. False if any old path remains or a python shebang points outside final."""
+    new_b, mask = str(new_root).encode(), b"\0WTDEPS\0"
     alts = b"|".join(re.escape(o.encode()) for o in sorted(olds, key=len, reverse=True))
     pat = re.compile(rb"(?:" + alts + rb")(?=[/'\"\s]|$)", re.M)
     new_pat = re.compile(re.escape(new_b) + rb"(?=[/'\"\s]|$)", re.M)
@@ -351,15 +377,33 @@ def rewrite_venv(venv: Path, olds: set[str], final: Path) -> bool:
         first = data.split(b"\n", 1)[0]
         if f.parent.name == "bin" and first.startswith(b"#!/") and b"python" in first and not first.startswith(b"#!" + str(final).encode() + b"/"):
             return False
+        # Editable installs and .pth entries must point at paths that exist in the new worktree (an uninitialised
+        # submodule or an untracked build dir in the donor would leave imports broken while pip reports them installed).
+        if f.suffix in (".pth", ".egg-link") or f.name.startswith("__editable__"):
+            for m in re.finditer(re.escape(new_b) + rb"/[^\s'\"\0]*", data):
+                p = m.group().decode(errors="replace")
+                if not p.startswith(str(final) + "/") and p != str(final) and not os.path.exists(p):
+                    return False
     return True
 
 
-def clone_venv(new: Path, files: list[str], pool) -> bool:
+def site_snapshot(venv: Path):
+    sites = sorted(venv.glob("lib/python*/site-packages"))
+    try:
+        return [(sp.stat().st_mtime, sorted(os.listdir(sp))) for sp in sites]
+    except OSError:
+        return None
+
+
+def clone_venv(new: Path, rel: Path, files: list[str], pool) -> bool:
+    """Clone a donor's venv for an install run in new/rel: the nearest .venv/venv at rel or above it."""
     spec = sorted(f for f in files if PY_SPEC.search(f) and "node_modules/" not in f)
-    if not spec or any(os.path.lexists(new / n) for n in VENV_NAMES):
+    levels = [rel, *rel.parents]
+    if not spec or any(os.path.lexists(new / lv / n) for lv in levels for n in VENV_NAMES):
         return False
     for d, d_files in pool():
-        venv = next((d / n for n in VENV_NAMES if (d / n / "pyvenv.cfg").is_file() and not (d / n).is_symlink()), None)
+        venv = next((d / lv / n for lv in levels for n in VENV_NAMES
+                     if (d / lv / n / "pyvenv.cfg").is_file() and not (d / lv / n).is_symlink()), None)
         if venv is None or sorted(f for f in d_files if PY_SPEC.search(f) and "node_modules/" not in f) != spec \
                 or not same_bytes(d, new, spec):
             continue
@@ -369,64 +413,26 @@ def clone_venv(new: Path, files: list[str], pool) -> bool:
         if not sites or max(sp.stat().st_mtime for sp in sites) < newest_mtime(d, spec):
             continue
         olds = {str(d), str(d.resolve())}
-        prefix = venv_prefix(venv)
-        if prefix:
-            olds |= {str(prefix.parent), str(prefix.parent.resolve())}
-        dst = new / venv.name
-        if clone_into(venv, dst, d, new, finish=lambda tmp: rewrite_venv(tmp, olds, dst)):
-            log(f"cloned {venv.name} from {d}")
+        prefix, vrel = venv_prefix(venv), str(venv.relative_to(d))
+        # The checkout root the venv was created under, if it was moved since (prefix minus its relative path).
+        if prefix and str(prefix).endswith("/" + vrel):
+            old_root = Path(str(prefix)[: -len(vrel) - 1])
+            olds |= {str(old_root), str(old_root.resolve())}
+        dst = new / vrel
+        before = site_snapshot(venv)
+
+        def finish(tmp: Path) -> bool:
+            # A concurrent pip/uv run in the donor would leave a half-written package in the copy.
+            return before is not None and site_snapshot(venv) == before and rewrite_venv(tmp, olds, dst, new)
+        if clone_into(venv, dst, d, new, finish=finish):
+            log(f"cloned {venv.relative_to(d)} from {d}")
             return True
-        log(f"skipped {venv.name} from {d}: clone or path rewrite failed")
+        log(f"skipped {venv.relative_to(d)} from {d}: clone, recheck or path rewrite failed")
         return False
     return False
 
 
-# ---- state and main --------------------------------------------------------------------------------------------------
-
-def state_file(new: Path) -> Path | None:
-    gd = git(["rev-parse", "--absolute-git-dir"], new)
-    return Path(gd.strip()) / STATE if gd else None
-
-
-def recorded(new: Path) -> dict[str, int]:
-    """Clones this hook made, as {target: inode}. A reinstall replaces the dir, so its inode no longer matches."""
-    sf = state_file(new)
-    out = {}
-    if sf and sf.is_file() and not sf.is_symlink():
-        for line in sf.read_text().splitlines():
-            t, _, ino = line.partition("\t")
-            if ino.isdigit():
-                out[t] = int(ino)
-    return out
-
-
-def record_clones(new: Path, made: list[tuple[str, int]]) -> None:
-    sf = state_file(new)
-    if sf and made:
-        merged = {**recorded(new), **dict(made)}
-        fd, tmp = tempfile.mkstemp(dir=sf.parent, prefix=".wtdeps-")
-        with os.fdopen(fd, "w") as out:
-            out.write("".join(f"{t}\t{i}\n" for t, i in sorted(merged.items())))
-        os.replace(tmp, sf)
-
-
-def npm_ci_pointless(new: Path, d: Path) -> bool:
-    """True when d's own node_modules is a clone this hook made and still matches d's own lockfile."""
-    rel = d.resolve().relative_to(new)
-    lock = next((n for n in NPM_LOCKS if (d / n).is_file()), None)
-    target = str(rel / "node_modules") if str(rel) != "." else "node_modules"
-    nm = d / "node_modules"
-    try:
-        same_dir = nm.is_dir() and not nm.is_symlink() and recorded(new).get(target) == nm.stat().st_ino
-    except OSError:
-        return False
-    return bool(lock) and same_dir and npm_tree_current(d, lock)
-
-
-def deny(reason: str) -> None:
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                             "permissionDecisionReason": reason}}))
-
+# ---- main ----------------------------------------------------------------------------------------------------------
 
 def main() -> int:
     data = json.load(sys.stdin)
@@ -436,29 +442,24 @@ def main() -> int:
     plan = steps(cmd, Path(data.get("cwd") or os.getcwd()))
     if not plan:
         return 0
-    installs = [(k, d) for k, d, _ in plan if k in ("npm-ci", "npm-install", "pip", "venv")]
     seen = {}
-    for kind, d in installs:
-        wt = worktree_of(d)
-        if wt:
-            seen.setdefault(wt, set()).add(kind)
-    for (new, root), kinds in seen.items():
+    for kind, d in plan:
+        # `npm ci` deletes node_modules first, so cloning before it would only waste time.
+        if kind in ("npm-install", "pip", "venv"):
+            wt = worktree_of(d)
+            if wt:
+                seen.setdefault(wt, []).append((kind, d))
+    for (new, root), acts in seen.items():
         cache = []
         pool = lambda: cache or cache.extend(donors(root, new)) or cache
         files = tracked(new)
-        if kinds & {"npm-ci", "npm-install"}:
-            record_clones(new, clone_npm(new, root, files, pool))
-        if kinds & {"pip"} and "venv" not in kinds:  # a command that creates the venv itself must get an empty slot
-            clone_venv(new, files, pool)
-    # Deny only a bare `[cd X &&] npm ci` whose own node_modules is a verified clone; anything else runs as written.
-    if all(k in ("cd", "npm-ci") for k, _, _ in plan) and [k for k, _, _ in plan].count("npm-ci") == 1:
-        kind, d, env = next(s for s in plan if s[0] == "npm-ci")
-        wt = worktree_of(d)
-        if wt and env.get(ALLOW_CI) != "1" and npm_ci_pointless(wt[0], d):
-            deny(f"{d / 'node_modules'} is a copy-on-write clone of a checkout with identical package files and a current "
-                 f"install, so it is ready to use. `npm ci` would delete it and reinstall several GB. Run `npm install` "
-                 f"for an incremental update. If the project generates code into node_modules (e.g. `prisma generate`) or "
-                 f"has native modules, rerun those steps. Run `{ALLOW_CI}=1 npm ci` to force a clean install.")
+        kinds = {k for k, _ in acts}
+        if "npm-install" in kinds:
+            clone_npm(new, files, pool)
+        if "pip" in kinds and "venv" not in kinds:  # a command that creates the venv itself must get an empty slot
+            for k, d in acts:
+                if k == "pip" and clone_venv(new, d.resolve().relative_to(new), files, pool):
+                    break
     return 0
 
 
