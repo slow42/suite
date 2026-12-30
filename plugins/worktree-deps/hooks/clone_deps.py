@@ -134,7 +134,9 @@ def clone_npm(new: Path, root: Path, files: list[str]) -> list[str]:
         if not missing or not inside(new / missing[0], new):
             continue
         for d in donors(root, new):
-            if set(tracked(d)) & set(spec) != set(spec) or not same_bytes(d, new, spec):
+            d_files = tracked(d)
+            # A donor that commits anything under node_modules could ship arbitrary code through the clone.
+            if set(d_files) & set(spec) != set(spec) or any("node_modules/" in f for f in d_files) or not same_bytes(d, new, spec):
                 continue
             if not npm_tree_current(d / lock_dir if lock_dir else d, Path(lock).name):
                 continue
@@ -160,13 +162,14 @@ def rewrite_venv(venv: Path, old_venv: Path, new_venv: Path) -> bool:
     for sp in venv.glob("lib/python*/site-packages"):
         files += [*sp.glob("*.pth"), *sp.glob("*.py"), *sp.glob("*.egg-link"), *sp.glob("*.dist-info/direct_url.json")]
     new_b, mask = str(new_venv.parent).encode(), b"\0WTDEPS\0"
+    new_pat = re.compile(re.escape(new_b) + rb"(?=[/'\"\s]|$)", re.M)
     real = venv.resolve()
     for f in files:
         if f.is_symlink() or not f.is_file() or real not in f.resolve().parents:
             continue
         data = f.read_bytes()
         # The new worktree usually sits under the donor checkout, so mask the new path before matching the old one.
-        masked = data.replace(new_b, mask)
+        masked = new_pat.sub(mask, data)
         if b"\0" in data[:1024] or not pat.search(masked):
             continue
         fd, tmp = tempfile.mkstemp(dir=f.parent, prefix=".wtdeps-")
@@ -174,7 +177,7 @@ def rewrite_venv(venv: Path, old_venv: Path, new_venv: Path) -> bool:
             out.write(pat.sub(new_b, masked).replace(mask, new_b))
             os.fchmod(out.fileno(), f.stat().st_mode & 0o7777)
         os.replace(tmp, f)
-        if pat.search(f.read_bytes().replace(new_b, mask)):
+        if pat.search(new_pat.sub(mask, f.read_bytes())):
             return False
     return True
 
