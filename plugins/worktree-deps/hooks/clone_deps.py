@@ -20,7 +20,7 @@ from pathlib import Path
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
 PY_SPEC = re.compile(
     r"(^|/)([^/]*requirements[^/]*\.(txt|in)|[^/]*constraints[^/]*\.txt|pyproject\.toml|setup\.py|setup\.cfg|uv\.lock|poetry\.lock|Pipfile\.lock|pdm\.lock|\.python-version)$"
-    r"|(^|/)requirements/[^/]+\.(txt|in)$"
+    r"|(^|/)[^/]*requirements[^/]*\.lock$|(^|/)requirements/.+\.(txt|in)$"
 )
 VENV_NAMES = (".venv", "venv")
 DEP_DIRS = {"node_modules", ".venv", "venv"}
@@ -58,6 +58,32 @@ def tracks_deps(files: list[str]) -> bool:
 
 # ---- command parsing -------------------------------------------------------------------------------------------------
 
+def strip_comments(cmd: str) -> str:
+    """Drop unquoted `# …` comments, tracking quotes, so an apostrophe in a comment ("# don't") can't pair with another."""
+    out, i, quote = [], 0, None
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(cmd):
+                out.append(cmd[i:i + 2])
+                i += 2
+                continue
+            quote = None if c == quote else quote
+        elif c == "\\" and i + 1 < len(cmd):
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            j = cmd.find("\n", i)
+            i = len(cmd) if j < 0 else j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
     """Split a shell command into (kind, dir) steps, following `cd` and restoring the dir after a `( … )` subshell.
     kind is npm-ci, npm-install, pip, venv, cd or other. None when it can't be tokenised (the hook then does nothing)."""
@@ -66,12 +92,9 @@ def steps(cmd: str, cwd: Path) -> list[tuple[str, Path]] | None:
         lex.whitespace_split, lex.commenters = True, ""
         return list(lex)
     try:
-        tokens = tokenise(cmd)
+        tokens = tokenise(strip_comments(cmd))
     except ValueError:
-        try:  # an apostrophe in a comment ("# don't …") unbalances quotes: retry without comments
-            tokens = tokenise(re.sub(r"(^|[ \t])#[^\n]*", r"\1", cmd, flags=re.M))
-        except ValueError:
-            return None
+        return None
     out, cur, here, stack, comment, skip = [], [], cwd, [], False, False
     for tok in tokens + [NL]:
         if tok == NL:
@@ -124,12 +147,15 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
     if prog == "cd":
         p = Path(os.path.expanduser(rest[0])) if rest else Path.home()
         return "cd", (p if p.is_absolute() else here / p)
+    if prog == "rm" and any(Path(a).name in DEP_DIRS for a in rest):
+        return "rm-deps", here  # the command clears deps itself: a clone would be deleted at once
     keys = {a.split("=", 1)[0] for a in rest}
     if keys & NOT_PROJECT or "--location=global" in rest or ["--location", "global"] in [rest[i:i + 2] for i in range(len(rest))]:
         return "other", here  # global, user or elsewhere-targeted installs don't use the project's deps
     if prog == "npm" and "-C" in rest:
         return "other", here  # -C is --prefix: installs elsewhere
-    if "/" in argv[0] and os.path.isabs(argv[0]) and not re.search(r"/\.?venv/bin/", argv[0]):
+    creates_venv = prog == "virtualenv" or "venv" in rest[:3] or "virtualenv" in rest[:3]
+    if "/" in argv[0] and os.path.isabs(argv[0]) and not re.search(r"/\.?venv/bin/", argv[0]) and not creates_venv:
         return "other", here  # an absolute installer outside a project venv (/tmp/tools/bin/pip)
     if prog == "npm":
         # The first word that isn't an option or an option's value (npm -w web install).
@@ -581,7 +607,7 @@ def main() -> int:
     seen = {}
     for kind, d in plan:
         # `npm ci` deletes node_modules first, so cloning before it would only waste time.
-        if kind in ("npm-install", "pip", "venv"):
+        if kind in ("npm-install", "npm-ci", "pip", "venv", "rm-deps"):
             wt = worktree_of(d)
             if wt:
                 seen.setdefault(wt, []).append((kind, d))
@@ -590,9 +616,9 @@ def main() -> int:
         pool = lambda: cache or cache.extend(donors(root, new)) or cache
         files = tracked(new)
         kinds = {k for k, _ in acts}
-        if "npm-install" in kinds:
+        if "npm-install" in kinds and not kinds & {"npm-ci", "rm-deps"}:
             clone_npm(new, [d.resolve().relative_to(new) for k, d in acts if k == "npm-install"], files, pool)
-        if "pip" in kinds and "venv" not in kinds:  # a command that creates the venv itself must get an empty slot
+        if "pip" in kinds and not kinds & {"venv", "rm-deps"}:  # a command that creates the venv itself must get an empty slot
             for k, d in acts:
                 if k == "pip":
                     clone_venv(new, root, d.resolve().relative_to(new), files, pool)
