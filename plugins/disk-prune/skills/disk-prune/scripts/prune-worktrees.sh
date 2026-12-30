@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
 # Remove worktrees listed (one absolute path per line) on stdin, keeping their branches.
-# Each dir is renamed into a fresh trash dir in <repo>/.claude/worktrees (gitignored, instant, same volume), worktree
-# metadata pruned, then exactly those trash dirs are deleted in a detached job so the call returns at once.
-# Refuses worktrees in use (inuse.sh, which must succeed) and ones with tracked edits; --untracked-ok allows untracked files.
+# Each dir is renamed into a fresh trash dir in <repo>/.claude/worktrees (gitignored, instant, same volume), only its own
+# metadata entry is removed, then exactly those trash dirs are deleted in a detached job so the call returns at once.
+# Refuses worktrees in use (inuse.sh, which must succeed), with tracked edits or with initialized submodules;
+# --untracked-ok allows untracked files.
 set -uo pipefail
 here=$(dirname "$0"); . "$here/lib.sh"
 UNTR_OK=0; [ "${1:-}" = "--untracked-ok" ] && UNTR_OK=1
 paths=$(cat); [ -n "$paths" ] || { echo "nothing to remove"; exit 0; }
 repos=$(while read -r p; do [ -d "$p" ] && repo_of "$p"; done <<< "$paths" | sort -u)
 busy=$(tr '\n' '\0' <<< "$repos" | xargs -0 bash "$here/inuse.sh") || { echo "ABORT: in-use check failed"; exit 1; }
-trashes=(); pruned=(); ok=0
+trashes=(); ok=0
 while read -r p; do
   [ -d "$p" ] || { echo "SKIP missing: $p"; continue; }
   [ "$(worktree_of "$p")" = "$p" ] || { echo "SKIP not a registered .claude worktree root: $p"; continue; }
   r=$(repo_of "$p")
   grep -qxF "$p" <<< "$busy" && { echo "SKIP in use: $p"; continue; }
-  st=$(git -C "$p" status --porcelain 2>/dev/null) || { echo "SKIP status failed: $p"; continue; }
+  st=$(git -C "$p" status --porcelain --untracked-files=normal 2>/dev/null) || { echo "SKIP status failed: $p"; continue; }
   if ! git -C "$p" symbolic-ref -q HEAD >/dev/null && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1)" ]; then
     echo "SKIP detached HEAD not on any ref: $p"; continue; fi
   if grep -qv '^??' <<< "$st" && [ -n "$st" ]; then echo "SKIP tracked edits: $p"; continue; fi
   if [ $UNTR_OK = 0 ] && grep -q '^??' <<< "$st"; then echo "SKIP untracked files: $p"; continue; fi
+  has_submodules "$p" && { echo "SKIP initialized submodules: $p"; continue; }
   busy_now "$r" "$p" && { echo "SKIP in use (re-check): $p"; continue; }
   t=$(new_trash "$r") || { echo "SKIP unsafe trash location: $p"; continue; }
   trashes+=("$t")
-  mv "$p" "$t/" && ok=$((ok+1)) && pruned+=("$r")
+  mv "$p" "$t/" || { echo "SKIP move failed: $p"; continue; }
+  # With the dir gone, `worktree remove` drops just this entry, unlike `prune`, which also drops other missing ones.
+  if git -C "$r" worktree remove "$p"; then ok=$((ok+1))
+  else mv "$t/$(basename "$p")" "$p"; echo "SKIP metadata removal failed, restored: $p"; fi
 done <<< "$paths"
-for r in $(printf '%s\n' "${pruned[@]:-}" | sort -u); do git -C "$r" worktree prune; done
 echo "removed: $ok (space frees as background delete runs)"
 bg_delete "${trashes[@]:-}"

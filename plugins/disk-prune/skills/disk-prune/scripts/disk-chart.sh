@@ -28,10 +28,14 @@ plan)
       {split($2,a," "); s=a[1]; u=s; gsub(/[0-9.]/,"",u); x=s+0
        g=(u=="TB")?x*1024:(u=="GB")?x:(u=="MB")?x/1024:(u=="kB"||u=="KB")?x/1048576:x/1073741824
        if (g>=0.05) printf "docker %s\t%.2f\n", tolower($1), g}'
+    [ -s "$d/stack_volumes.tsv" ] && awk -F'\t' '
+      {u=$4; gsub(/[0-9.]/,"",u); x=$4+0
+       s[$1]+=(u=="TB")?x*1024:(u=="GB")?x:(u=="MB")?x/1024:(u=="kB"||u=="KB")?x/1048576:x/1073741824}
+      END{for (p in s) if (s[p]>=0.05) printf "stack %s volumes\t%.2f\n", p, s[p]}' "$d/stack_volumes.tsv" | sort
     awk -F'\t' '$1!="KEEP"{s[$1]+=$10} END{for (t in s) if (s[t]>=51) printf "worktrees tier %s\t%.2f\n", t, s[t]/1024}' "$d/worktrees.tsv" | sort
     [ -s "$d/deps.tsv" ] && awk -F'\t' '{s+=$3} END{if (s>=51) printf "deps in idle worktrees\t%.2f\n", s/1024}' "$d/deps.tsv"
   } | bars GB
-  echo "(stopped stacks' volumes count as reclaimable only after their stacks are taken down;"
+  echo "(stack volumes are freed only by --with-volumes and are not yet in the docker volumes row;"
   echo " deps overlap tier rows, and APFS-cloned deps share blocks, so their real gain can be lower)" ;;
 record)
   log=$2; rm -f "$log.stop"; : > "$log"

@@ -1,4 +1,4 @@
-# Sourced by the apply scripts. Trash dirs are per run, inside a verified physical <repo>/.claude/worktrees, and only
+# Sourced by the other scripts. Trash dirs are per run, inside a verified physical <repo>/.claude/worktrees, and only
 # the exact dirs this run created are ever deleted.
 
 # repo_of <path inside a worktree>: print the main checkout's root (from git, not from parsing the path).
@@ -12,7 +12,28 @@ worktree_of() {
   local w r; w=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1
   r=$(repo_of "$w") || return 1
   [ "$(dirname "$w")" = "$r/.claude/worktrees" ] || return 1
-  git -C "$r" worktree list --porcelain 2>/dev/null | grep -qxF "worktree $w" && echo "$w"
+  local wl; wl=$(git -C "$r" worktree list --porcelain 2>/dev/null) || return 1   # captured: grep -q on a pipe SIGPIPEs git
+  grep -qxF "worktree $w" <<< "$wl" && echo "$w"
+}
+
+# docker_state: 0 daemon up, 1 docker absent or daemon confirmed not running, 2 unknown (callers must fail closed).
+docker_state() {
+  command -v docker >/dev/null 2>&1 || return 1
+  local out; out=$(docker version --format '{{.Server.Version}}' 2>&1) && return 0   # `docker info` can exit 0 with no daemon
+  grep -qE 'Cannot connect to the Docker daemon|connect: (no such file or directory|connection refused)' <<< "$out" && return 1
+  return 2
+}
+
+# has_submodules <worktree>: true when it has initialized submodules (their commits die with the worktree) or it cannot tell.
+has_submodules() {
+  local gd idx path
+  gd=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  [ -e "$gd/modules" ] && return 0
+  idx=$(git -C "$1" -c core.quotePath=false ls-files --stage 2>/dev/null) || return 0
+  while IFS= read -r path; do
+    case $path in '') ;; '"'*) return 0 ;; *) [ -e "$1/$path/.git" ] && return 0 ;; esac
+  done <<< "$(awk -F'\t' '/^160000 /{print $2}' <<< "$idx")"
+  return 1
 }
 
 # new_trash <repo>: create and print a fresh trash dir, refusing symlinked or relocated .claude/worktrees.

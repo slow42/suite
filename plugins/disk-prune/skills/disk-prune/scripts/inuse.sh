@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Print the root of every registered .claude worktree of the given repos (absolute paths) that is in use: a process has
-# its cwd inside it, git has it locked, a running compose stack's config lives in it, or a non-deps file changed in the
-# last RECENT_MIN minutes (default 360; an idle subagent holds no cwd between commands).
+# its cwd inside it, git has it locked, a running compose stack's config or a running container's bind mount lives in it,
+# or a non-deps file changed in the last RECENT_MIN minutes (default 360; an idle subagent holds no cwd between commands).
 # Exits non-zero if any check cannot run, so callers fail closed.
 set -uo pipefail
+. "$(dirname "$0")/lib.sh"
 roots=$(mktemp); locks=$(mktemp); trap 'rm -f "$roots" "$locks"' EXIT
 for r in "$@"; do
   wl=$(git -C "$r" worktree list --porcelain) || { echo "inuse: git worktree list failed: $r" >&2; exit 1; }
@@ -20,14 +21,26 @@ under_roots < "$locks" || { echo "inuse: lock mapping failed" >&2; exit 1; }
 cwds=$(lsof -d cwd -Fn 2>/dev/null) || { echo "inuse: lsof failed" >&2; exit 1; }
 sed -n 's/^n//p' <<< "$cwds" | under_roots || { echo "inuse: cwd mapping failed" >&2; exit 1; }
 
-if docker info >/dev/null 2>&1; then   # Docker not running means no running stacks
+docker_state; ds=$?
+[ $ds != 2 ] || { echo "inuse: cannot tell whether Docker is running" >&2; exit 1; }
+if [ $ds = 0 ]; then
   stacks=$(docker compose ls --format json) || { echo "inuse: docker compose ls failed" >&2; exit 1; }
   cfgs=$(jq -r '.[] | select(.Status | test("running|restarting|paused")) | .ConfigFiles' <<< "$stacks") \
     || { echo "inuse: parsing compose stacks failed" >&2; exit 1; }
   tr ',' '\n' <<< "$cfgs" | under_roots || { echo "inuse: stack mapping failed" >&2; exit 1; }
+  ids=$(docker ps -q) || { echo "inuse: docker ps failed" >&2; exit 1; }
+  if [ -n "$ids" ]; then
+    mounts=$(docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' $ids) \
+      || { echo "inuse: docker inspect failed" >&2; exit 1; }
+    # Docker Desktop may prefix /host_mnt, and a source may be a symlinked path, so map both spellings.
+    sed 's#^/host_mnt/#/#' <<< "$mounts" | while IFS= read -r m; do
+      printf '%s\n' "$m"; if [ -n "$m" ] && [ -d "$m" ]; then (cd "$m" && pwd -P); fi
+    done | under_roots || { echo "inuse: mount mapping failed" >&2; exit 1; }
+  fi
 fi
 
-while read -r w; do
-  [ -n "$(find "$w" -maxdepth 4 \( -name .git -o -name node_modules -o -name .venv -o -name '.*_cache' \) -prune \
-    -o -type f -mmin -"${RECENT_MIN:-360}" -print -quit 2>/dev/null)" ] && echo "$w" &
+while IFS= read -r w; do
+  { out=$(find "$w" \( -name .git -o -name node_modules -o -name .venv -o -name '.*_cache' \) -prune \
+      -o -type f -mmin -"${RECENT_MIN:-360}" -print -quit 2>/dev/null) || out=unreadable   # a failed scan counts as in use
+    [ -z "$out" ] || printf '%s\n' "$w"; } &
 done < "$roots"; wait

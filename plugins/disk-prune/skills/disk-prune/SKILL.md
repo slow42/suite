@@ -9,14 +9,14 @@ Survey read-only, let the user pick, then delete in parallel while charting free
 
 ## 1. Survey (~1 min)
 
-Run `bash scripts/survey.sh $D` in the foreground, then `bash scripts/disk-chart.sh plan $D` and show its histogram. Worktrees are found under `$REPOS_ROOT` (default `~/repos`); rows land in `$D/worktrees.tsv`, stopped stacks in `$D/stopped.tsv`.
+Run `bash scripts/survey.sh $D` in the foreground, then `bash scripts/disk-chart.sh plan $D` and show its histogram. Worktrees are found under `$REPOS_ROOT` (default `~/repos`); rows land in `$D/worktrees.tsv`, stopped stacks in `$D/stopped.tsv`, their named volumes and sizes in `$D/stack_volumes.tsv` (project, status, volume, size; `-` none, `?` unknown).
 
 Tiers (branches are always kept, so committed work survives every tier):
 - **A**: no tracked edits, and either the PR is merged or closed, or there is no PR and HEAD is already on another branch (`pr` column `on:<ref>`, typically a finished subagent worktree) and the worktree is a day old.
 - **B**: no PR, no tracked edits, last commit ≥7 days (`MIN_AGE_DAYS`). `local_only_commits` > 0 means work lives only in the branch: say so.
-- **`*` suffix**: has untracked files that removal deletes. List them with `git -C <path> status --porcelain`.
-- **KEEP**: open PR, tracked edits, recent, in use, detached HEAD no ref contains, or a git/gh call failed. Never offer these.
-- **In use** (`$D/inuse.txt`, from `scripts/inuse.sh`): a process has its cwd inside, git has it locked, a running stack mounts it, or a non-deps file changed in the last `RECENT_MIN` minutes (default 360). Every apply script re-checks this.
+- **`*` suffix**: has untracked files that removal deletes. List them with `git -C <path> status --porcelain --untracked-files=normal`.
+- **KEEP**: open PR, tracked edits, recent, in use, detached HEAD no ref contains, initialized submodules (their commits would be lost), or a git/gh call failed. Never offer these.
+- **In use** (`$D/inuse.txt`, from `scripts/inuse.sh`): a process has its cwd inside, git has it locked, a running stack's config or a running container's bind mount is inside it, or a non-deps file changed in the last `RECENT_MIN` minutes (default 360). Every apply script re-checks this.
 
 Deps: `$D/deps.tsv` lists gitignored `node_modules`, `.venv`, `venv`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.next` and `.turbo` dirs in every idle worktree, KEEP rows included (worktree, dir, MB). Stripping them keeps code, commits and untracked files; the user reinstalls deps before working there again. Deps are usually most of a worktree's size.
 
@@ -24,12 +24,14 @@ Removal also deletes ignored files (`node_modules`, `.venv`, `.env`), which matt
 
 ## 2. Ask
 
-One multi-select question (the ask-user tool if the agent has one, else a numbered list): stopped stacks, unused images, unused volumes, build cache, tier A, tier B, include `*` rows, strip deps in idle worktrees. Show GB per option from the plan chart. Unused volumes means the orphaned named volumes in `$D/unused_volumes.txt` (chosen stacks' own volumes go with the stack): show that list in the option.
+One multi-select question (the ask-user tool if the agent has one, else a numbered list): unused images, unused volumes, build cache, tier A, tier B, include `*` rows, strip deps in idle worktrees. Show GB per option from the plan chart. Unused volumes means the orphaned named volumes in `$D/unused_volumes.txt`: show that list in the option.
+
+Then ask about each stopped stack separately, naming its volumes and sizes from `$D/stack_volumes.tsv`, with three choices: leave it; remove containers but keep volumes; remove containers **and permanently delete its volumes** (databases included, plus anonymous volumes). Never infer volume deletion from a general yes; if a stack's volumes are `?`, do not offer deletion. Kept volumes show up as orphaned in the next survey.
 
 ## 3. Apply, charting free space
 
 1. Start `bash scripts/disk-chart.sh record $D/free.log` in the background.
-2. Docker, in the background (image prune alone can exceed 10 min on Docker Desktop): `bash scripts/prune-docker.sh [--images] [--volumes $D/unused_volumes.txt] [--build-cache] <stopped project names…>`, flags for the chosen options only. It re-checks each stack and skips any that came back up.
+2. Docker, in the background (image prune alone can exceed 10 min on Docker Desktop): `bash scripts/prune-docker.sh [--images] [--volumes $D/unused_volumes.txt] [--build-cache] [--with-volumes <project>]… [<project>…]`, flags for the chosen options only: `--with-volumes` only for stacks whose volume deletion the user chose, bare names for keep-volumes. It re-checks each stack and skips any that came back up.
 3. Worktrees, concurrently: `awk -F'\t' '<tier filter> {print $4}' $D/worktrees.tsv | bash scripts/prune-worktrees.sh [--untracked-ok]`. Returns in seconds: dirs are renamed into a gitignored trash and deleted by a detached job. It re-checks use and edits and prints every SKIP.
 4. Deps, after step 3: `cut -f2 $D/deps.tsv | bash scripts/strip-deps.sh`. Same trash mechanism; dirs of worktrees removed in step 3 are ignored.
 

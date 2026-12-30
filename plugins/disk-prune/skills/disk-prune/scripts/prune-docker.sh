@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Tear down named compose projects (with volumes) in parallel, then run only the prunes asked for.
-# Usage: prune-docker.sh [--images] [--volumes <approved-list-file>] [--build-cache] [project ...]
+# Tear down named compose projects in parallel, then run only the prunes asked for.
+# Usage: prune-docker.sh [--images] [--volumes <approved-list-file>] [--build-cache] [--with-volumes <project>]... [project ...]
+# Bare projects keep their volumes; --with-volumes <project> also deletes that project's volumes. List each project once.
 # --volumes removes only the names in the file (the survey's unused_volumes.txt the user approved); in-use ones are refused by Docker.
 set -uo pipefail
 DISK=${DISK:-$( [ -d /System/Volumes/Data ] && echo /System/Volumes/Data || echo / )}  # macOS data volume, else root
-IMG=0 VOLS="" BLD=0; projects=()
-while [ $# -gt 0 ]; do case $1 in --images) IMG=1;; --volumes) VOLS=$2; shift;; --build-cache) BLD=1;; *) projects+=("$1");; esac; shift; done
-# Re-check state right before down -v: anything not fully exited/created/dead is live and skipped.
-for p in "${projects[@]}"; do
+IMG=0 VOLS="" BLD=0; projects=()   # entries are v:<project> (delete volumes) or k:<project> (keep)
+while [ $# -gt 0 ]; do case $1 in
+  --images) IMG=1;; --volumes) VOLS=$2; shift;; --build-cache) BLD=1;; --with-volumes) projects+=("v:$2"); shift;;
+  -*) echo "unknown option: $1" >&2; exit 2;; *) projects+=("k:$1");; esac; shift; done
+# Re-check state right before down: anything not fully exited/created/dead is live and skipped.
+for e in ${projects[@]+"${projects[@]}"}; do
+  p=${e#?:}; flag=""; [ "${e%%:*}" = v ] && flag=-v
   states=$(docker ps -a --filter "label=com.docker.compose.project=$p" --format '{{.State}}') || { echo "SKIP state check failed: $p"; continue; }
   if grep -qvE '^(exited|created|dead)$' <<< "$states" && [ -n "$states" ]; then echo "SKIP live stack: $p"; continue; fi
-  docker compose -p "$p" down -v --remove-orphans >/dev/null 2>&1 &
+  { docker compose -p "$p" down $flag --remove-orphans >/dev/null 2>&1 || echo "FAILED down: $p"; } &
 done; wait
 log=$(mktemp)
 [ $BLD = 1 ] && { docker builder prune -af >"$log" 2>&1 & }   # independent of images/volumes
