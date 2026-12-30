@@ -127,6 +127,10 @@ def classify(argv: list[str], here: Path) -> tuple[str, Path]:
     keys = {a.split("=", 1)[0] for a in rest}
     if keys & NOT_PROJECT or "--location=global" in rest or ["--location", "global"] in [rest[i:i + 2] for i in range(len(rest))]:
         return "other", here  # global, user or elsewhere-targeted installs don't use the project's deps
+    if prog == "npm" and "-C" in rest:
+        return "other", here  # -C is --prefix: installs elsewhere
+    if "/" in argv[0] and os.path.isabs(argv[0]) and not re.search(r"/\.?venv/bin/", argv[0]):
+        return "other", here  # an absolute installer outside a project venv (/tmp/tools/bin/pip)
     if prog == "npm":
         # The first word that isn't an option or an option's value (npm -w web install).
         sub = next((a for i, a in enumerate(rest) if not a.startswith("-")
@@ -262,6 +266,7 @@ def clone_into(src: Path, dst: Path, src_root: Path, dst_root: Path, finish=None
     if not cow_supported(src, dst.parent):
         return False
     stage = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".wtdeps-"))
+    (stage / ".gitignore").write_text("*\n")  # if the hook is killed mid-copy, git still ignores the leftover
     tmp = stage / dst.name
     try:
         if sys.platform == "darwin":
@@ -333,7 +338,9 @@ def workspace_targets(base: Path, lock_name: str, lock_dir: str) -> list[str] | 
     except (OSError, ValueError):
         return None
     pre = f"{lock_dir}/" if lock_dir else ""
-    return sorted({f"{pre}node_modules"} | {f"{pre}{k}/node_modules" for k in pkgs if k and "node_modules" not in k})
+    # file:../x dependencies appear as ../x keys: those projects aren't this lockfile's to clone.
+    inside_keys = [k for k in pkgs if k and "node_modules" not in k and not k.startswith(("/", "..")) and "/../" not in f"/{k}/"]
+    return sorted({f"{pre}node_modules"} | {f"{pre}{k}/node_modules" for k in inside_keys})
 
 
 def npm_quiet(nm: Path, hidden: Path) -> tuple | None:
@@ -361,10 +368,12 @@ def disk_patches(base: Path) -> dict[str, bytes] | None:
 
 def clone_npm(new: Path, rels: list[Path], files: list[str], pool) -> list[str]:
     """Clone node_modules for the npm projects the install dirs (rels, relative to new) belong to."""
-    cloned = []
-    for lock, lock_dir, spec, _ in npm_groups(files):
-        # Only the project an install runs in (or a workspace below it); other lockfiles aren't touched by it.
-        if not any(lock_dir == "" or str(r) == lock_dir or str(r).startswith(lock_dir + "/") for r in rels):
+    cloned, groups = [], list(npm_groups(files))
+    contains = lambda ld, r: ld == "" or r == ld or r.startswith(ld + "/")
+    # Only the innermost lockfile project around each install dir; other lockfiles aren't touched by it.
+    wanted = {max((g[1] for g in groups if contains(g[1], "" if str(r) == "." else str(r))), key=len, default=None) for r in rels}
+    for lock, lock_dir, spec, _ in groups:
+        if lock_dir not in wanted:
             continue
         base_new = new / lock_dir if lock_dir else new
         # Once the project's own node_modules exists, leave it to npm: later installs mustn't rescan donors.
@@ -461,7 +470,7 @@ def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path, foreig
             return False  # a script bound to another environment's interpreter
         # Editable installs and .pth entries must point at paths that exist in the new worktree (an uninitialised
         # submodule or an untracked build dir in the donor would leave imports broken while pip reports them installed).
-        if f.suffix in (".pth", ".egg-link") or f.name.startswith("__editable__"):
+        if "site-packages" in f.parts:  # .pth, editable finders and meson/scikit-build loaders alike
             for m in re.finditer(re.escape(new_b) + rb"/[^\s'\"\0]*", data):
                 p = m.group().decode(errors="replace")
                 if p.startswith(str(final) + "/") or p == str(final):
@@ -475,10 +484,42 @@ def rewrite_venv(venv: Path, olds: set[str], final: Path, new_root: Path, foreig
     return True
 
 
+def donor_paths_ok(venv: Path, olds: set[str], new: Path, foreign: set[str]) -> bool:
+    """Read-only precheck of the donor's site-packages, so a venv the rewrite would reject is never copied: every
+    path under the donor root must exist (non-empty) in the new worktree, and none may point into another checkout."""
+    real_venv = venv.resolve()
+    roots = sorted(olds, key=len, reverse=True)
+    for sp in venv.glob("lib/python*/site-packages"):
+        for f in [*sp.glob("*.pth"), *sp.glob("*.py"), *sp.glob("*.egg-link")]:
+            try:
+                text = f.read_text(errors="replace") if f.stat().st_size < 1 << 20 else ""
+            except OSError:
+                return False
+            for m in re.finditer(r"/[^\s'\"\0:;,]+", text):
+                path = m.group()
+                if any(path == o or path.startswith(o + "/") for o in foreign - olds):
+                    if not any(path == o or path.startswith(o + "/") for o in olds):
+                        return False
+                old = next((o for o in roots if path == o or path.startswith(o + "/")), None)
+                if old is None:
+                    continue
+                if Path(path).resolve() == real_venv or real_venv in Path(path).resolve().parents:
+                    continue
+                mapped = str(new) + path[len(old):]
+                if os.path.isdir(mapped):
+                    if not any(os.scandir(mapped)):
+                        return False
+                elif not os.path.exists(mapped) and not os.path.exists(mapped + ".py"):
+                    return False
+    return True
+
+
 def site_snapshot(venv: Path):
     sites = sorted(venv.glob("lib/python*/site-packages"))
     try:
-        return [(sp.stat().st_mtime, sorted(os.listdir(sp))) for sp in sites]
+        # Entry mtimes too: pip extracting into an existing package dir bumps that dir, not site-packages.
+        return [(sp.stat().st_mtime, sorted((e.name, e.stat(follow_symlinks=False).st_mtime) for e in os.scandir(sp)))
+                for sp in sites]
     except OSError:
         return None
 
@@ -512,9 +553,13 @@ def clone_venv(new: Path, root: Path, rel: Path, files: list[str], pool) -> bool
         dst = new / vrel
         before = site_snapshot(venv)
 
+        foreign = {str(x) for w in [root, *worktree_paths(root)] for x in (w, w.resolve())} - olds - {str(new)}
+        if not donor_paths_ok(venv, olds, new, foreign):
+            log(f"skipped {vrel} from {d}: it references paths missing here or in another checkout")
+            continue
+
         def finish(tmp: Path) -> bool:
             # A concurrent pip/uv run in the donor would leave a half-written package in the copy.
-            foreign = {str(x) for w in [root, *worktree_paths(root)] for x in (w, w.resolve())} - olds - {str(new)}
             return before is not None and site_snapshot(venv) == before and rewrite_venv(tmp, olds, dst, new, foreign)
         if clone_into(venv, dst, d, new, finish=finish):
             log(f"cloned {venv.relative_to(d)} from {d}")
@@ -549,8 +594,8 @@ def main() -> int:
             clone_npm(new, [d.resolve().relative_to(new) for k, d in acts if k == "npm-install"], files, pool)
         if "pip" in kinds and "venv" not in kinds:  # a command that creates the venv itself must get an empty slot
             for k, d in acts:
-                if k == "pip" and clone_venv(new, root, d.resolve().relative_to(new), files, pool):
-                    break
+                if k == "pip":
+                    clone_venv(new, root, d.resolve().relative_to(new), files, pool)
     return 0
 
 
