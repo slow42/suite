@@ -18,7 +18,7 @@ while read -r p; do
   r=$(repo_of "$p")
   has_line "$busy" "$p" && { echo "SKIP in use: $p"; continue; }
   st=$(git -C "$p" status --porcelain --untracked-files=normal 2>/dev/null) || { echo "SKIP status failed: $p"; continue; }
-  if ! git -C "$p" symbolic-ref -q HEAD >/dev/null && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1)" ]; then
+  if ! git -C "$p" symbolic-ref -q HEAD >/dev/null && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1 refs/heads refs/remotes refs/tags)" ]; then
     echo "SKIP detached HEAD not on any ref: $p"; continue; fi
   tracked=$(printf '%s\n' "$st" | sed -e '/^??/d' -e '/^$/d') || { echo "SKIP status failed: $p"; continue; }
   [ -z "$tracked" ] || { echo "SKIP tracked edits: $p"; continue; }
@@ -26,11 +26,11 @@ while read -r p; do
   has_submodules "$p" && { echo "SKIP initialized submodules: $p"; continue; }
   busy_now "$r" "$p" && { echo "SKIP in use (re-check): $p"; continue; }
   t=$(new_trash "$r") || { echo "SKIP unsafe trash location: $p"; continue; }
-  trashes+=("$t")
-  mv "$p" "$t/" || { echo "SKIP move failed: $p"; continue; }
+  mv "$p" "$t/" || { rmdir "$t" 2>/dev/null; echo "SKIP move failed: $p (check $t)"; continue; }
   # With the dir gone, `worktree remove` drops just this entry, unlike `prune`, which also drops other missing ones.
-  if git -C "$r" worktree remove "$p"; then ok=$((ok+1))
-  else mv "$t/$(basename "$p")" "$p"; echo "SKIP metadata removal failed, restored: $p"; fi
+  if git -C "$r" worktree remove "$p"; then trashes+=("$t"); ok=$((ok+1))
+  elif mv "$t/$(basename "$p")" "$p"; then rmdir "$t" 2>/dev/null; echo "SKIP metadata removal failed, restored: $p"
+  else : > "$t/.keep"; echo "SKIP metadata removal and restore failed, NOT deleted, worktree is now at: $t/$(basename "$p")"; fi
 done <<< "$paths"
 echo "removed: $ok (space frees as background delete runs)"
 bg_delete "${trashes[@]:-}"

@@ -18,8 +18,7 @@ while read -r d; do
   git -C "$w" check-ignore -q "${d#"$w"/}" 2>/dev/null || { echo "SKIP not gitignored: $d"; continue; }
   busy_now "$(repo_of "$w")" "$w" && { echo "SKIP in use (re-check): $d"; continue; }
   t=$(new_trash "$(repo_of "$w")") || { echo "SKIP unsafe trash location: $d"; continue; }
-  trashes+=("$t")
-  mv "$d" "$t/" && ok=$((ok+1))
+  if mv "$d" "$t/"; then trashes+=("$t"); ok=$((ok+1)); else rmdir "$t" 2>/dev/null; echo "SKIP move failed: $d (check $t)"; fi
 done <<< "$paths"
 echo "stripped: $ok dirs (space frees as background delete runs; reinstall deps before using those worktrees)"
 bg_delete "${trashes[@]:-}"

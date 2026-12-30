@@ -38,13 +38,27 @@ else
   : > "$OUT/stopped.tsv"; : > "$OUT/stack_volumes.tsv"; : > "$OUT/unused_volumes.txt"
 fi
 
-# Worktrees: one git repo per .claude/worktrees dir, as a physical absolute path to match git's (basenames collide).
+: > "$OUT/omitted.txt"
+# Worktrees: one main checkout per repo, as a physical absolute path to match git's (basenames collide).
 # -L follows symlinked root and repo dirs; maxdepth bounds loops, and sort -u merges repos reached twice.
 ROOT=$(cd "$ROOT" 2>/dev/null && pwd -P) || ROOT=${REPOS_ROOT:-$HOME/repos}
 find -L "$ROOT" -maxdepth 5 \( -name node_modules -o -name .git \) -prune -o -type d -path '*/.claude/worktrees' -print -prune 2>/dev/null \
   | sed 's#/\.claude/worktrees$##' | while IFS= read -r r; do
-      [ ! -L "$r/.claude" ] && [ ! -L "$r/.claude/worktrees" ] && git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && (cd "$r" && pwd -P)
+      [ ! -L "$r/.claude" ] && [ ! -L "$r/.claude/worktrees" ] && git -C "$r" rev-parse --git-dir >/dev/null 2>&1 || continue
+      # Same rule as apply (worktree_of): everything hangs off the main checkout git reports.
+      if m=$(repo_of "$r"); then (cd "$m" && pwd -P); else echo "$r (no main checkout with a .git dir)" >> "$OUT/omitted.txt"; fi
     done | sort -u > "$OUT/repos.txt"
+# Trash left by an interrupted or failed background delete.
+while IFS= read -r r; do
+  for t in "$r"/.claude/worktrees/.trash-*; do
+    if [ -d "$t" ] && [ ! -L "$t" ]; then printf '%s\t%s\n' "$t" "$(du -sm "$t" 2>/dev/null | cut -f1)"; fi
+  done
+done < "$OUT/repos.txt" > "$OUT/trash.tsv"
+awk -F'\t' '{s+=$2} END{if (NR) printf "leftover trash dirs: %d, %.1f GB -> %s (path, MB)\n", NR, s/1024, f}' f="$OUT/trash.tsv" "$OUT/trash.tsv"
+while IFS= read -r r; do
+  log=$r/.claude/worktrees/.trash.log
+  if [ -s "$log" ] && grep -qF "$r/.claude/worktrees/.trash-" "$OUT/trash.tsv"; then echo "delete errors ($log):"; tail -3 "$log"; fi
+done < "$OUT/repos.txt"
 [ -s "$OUT/repos.txt" ] || echo "no git repos with .claude/worktrees found under $ROOT (set REPOS_ROOT)"
 tr '\n' '\0' < "$OUT/repos.txt" | xargs -0 bash "$(dirname "$0")/inuse.sh" > "$OUT/inuse.txt" \
   || { echo "in-use check failed; refusing to classify worktrees" >&2; exit 1; }
@@ -70,13 +84,15 @@ for f in "$PRDIR"/open.*; do
 done
 
 stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branch holding HEAD, or -) and born_d
-  IFS=$'\t' read -r r p b l <<< "$1"
+  IFS=$'\t' read -r r p b l nest <<< "$1"
   if [ ! -d "$p" ]; then return; fi
   ts=$(git -C "$p" log -1 --no-show-signature --format=%ct 2>/dev/null)
   case $ts in ''|*[!0-9]*) age=0 ;; *) age=$(( ($(date +%s) - ts) / 86400 )) ;; esac   # unreadable date counts as new
   st=$(git -C "$p" status --porcelain --untracked-files=normal 2>/dev/null) || { printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\t-\t0\n' "$r" "$p" "$b" "$l"; return; }
-  if [ "$b" = - ] && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1 2>/dev/null)" ]; then
+  if [ "$b" = - ] && [ -z "$(git -C "$p" for-each-ref --contains HEAD --count=1 refs/heads refs/remotes refs/tags 2>/dev/null)" ]; then
     printf '%s\t%s\t%s\t0\t-1\t0\t?\t0\t%s\t-\t0\n' "$r" "$p" "$b" "$l"; return; fi
+  if [ "$nest" = yes ]; then   # apply refuses a worktree that contains another
+    printf '%s\t%s\t%s\t%s\t-1\t0\t?\t0\t%s\tnested-worktree\t0\n' "$r" "$p" "$b" "$age" "$l"; return; fi
   if has_submodules "$p"; then
     printf '%s\t%s\t%s\t%s\t-1\t0\t?\t0\t%s\tsubmodules\t0\n' "$r" "$p" "$b" "$age" "$l"; return; fi
   if [ -z "$st" ]; then dirty=0; untr=0; else dirty=$(grep -vc "^??" <<< "$st"); untr=$(grep -c "^??" <<< "$st"); fi
@@ -93,10 +109,14 @@ stat_one() { # repo<TAB>path<TAB>branch<TAB>locked -> adds on_ref (another branc
 }
 export -f stat_one has_submodules
 while read -r r; do
-  git -C "$r" worktree list --porcelain | awk -v r="$r" '
-    /^worktree /{p=substr($0,10); b="-"; l="no"} /^branch /{b=substr($0,19)} /^locked/{l="yes"}
-    /^$/{ if (p ~ /\/\.claude\/worktrees\//) print r"\t"p"\t"b"\t"l }
-    END{ if (p ~ /\/\.claude\/worktrees\//) print r"\t"p"\t"b"\t"l }' | sort -u
+  # Rows are direct children of <repo>/.claude/worktrees only; other .claude worktrees are noted, not offered.
+  git -C "$r" worktree list --porcelain | awk -v r="$r" -v om="$OUT/omitted.txt" '
+    /^worktree /{p[++n]=substr($0,10); b[n]="-"; l[n]="no"} /^branch /{b[n]=substr($0,19)} /^locked/{l[n]="yes"}
+    END{ d=r"/.claude/worktrees/"
+      for (i=2;i<=n;i++) { q=p[i]; if (q !~ /\/\.claude\/worktrees\//) continue
+        if (index(q,d)!=1 || index(substr(q,length(d)+1),"/")) { print q >> om; continue }
+        nest="no"; for (j=2;j<=n;j++) if (index(p[j], q"/")==1) nest="yes"
+        print r"\t"q"\t"b[i]"\t"l[i]"\t"nest } }'
 done < "$OUT/repos.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'stat_one "$1"' _ > "$OUT/wt_raw.tsv"
 
 # Classify. A: PR merged/closed, or no PR and HEAD already on another branch (finished subagent work) and the worktree is a day old;
@@ -165,4 +185,5 @@ deps_one() {
 export -f deps_one
 cut -f4 "$OUT/worktrees.tsv" | grep -vxFf "$OUT/inuse.txt" | tr '\n' '\0' | xargs -0 -n1 -P 16 bash -c 'deps_one "$1"' _ > "$OUT/deps.tsv"
 awk -F'\t' '{s+=$3} END{printf "deps in idle worktrees: %d dirs %.1f GB -> %s/deps.tsv (worktree, dir, MB)\n", NR, s/1024, "'"$OUT"'"}' "$OUT/deps.tsv"
+[ -s "$OUT/omitted.txt" ] && { echo "not offered (only direct children of a main checkout's .claude/worktrees are prunable):"; sort -u "$OUT/omitted.txt" | sed 's/^/  /'; }
 echo "out: $OUT"

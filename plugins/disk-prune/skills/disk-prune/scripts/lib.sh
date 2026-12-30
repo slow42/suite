@@ -48,10 +48,12 @@ new_trash() {
   mktemp -d "$r/.claude/worktrees/.trash-XXXXXX"
 }
 
-# bg_delete <dir>...: delete in a detached job so callers return at once.
+# bg_delete <trash dir>...: delete in detached jobs so callers return at once; failures go to .trash.log beside the dir.
 bg_delete() {
-  local a=() x; for x in "$@"; do [ -n "$x" ] && a+=("$x"); done
-  [ ${#a[@]} -gt 0 ] && { nohup rm -rf -- "${a[@]}" >/dev/null 2>&1 & }
+  local x; for x in "$@"; do
+    [ -n "$x" ] || continue
+    nohup sh -c 'e=$(rm -rf -- "$1" 2>&1) || printf "%s\n" "$e" >> "$2"' _ "$x" "$(dirname "$x")/.trash.log" >/dev/null 2>&1 &
+  done
   return 0
 }
 

@@ -31,7 +31,8 @@ spellings() {
     [ -n "$m" ] || continue
     printf '%s\n' "$m" || exit 1
     [ -d "$m" ] || m=$(dirname "$m")
-    if [ -d "$m" ]; then (cd "$m" && pwd -P) || exit 1; fi
+    # An unreadable source (another uid's 0700 dir) keeps only its literal spelling.
+    if [ -d "$m" ] && phys=$(cd "$m" 2>/dev/null && pwd -P); then printf '%s\n' "$phys" || exit 1; fi
   done
 }
 if [ $ds = 0 ]; then
@@ -41,8 +42,15 @@ if [ $ds = 0 ]; then
   printf '%s\n' "$cfgs" | tr ',' '\n' | spellings | under_roots || { echo "inuse: stack mapping failed" >&2; exit 1; }
   ids=$(docker ps -aq) || { echo "inuse: docker ps failed" >&2; exit 1; }
   if [ -n "$ids" ]; then
-    mounts=$(docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' $ids) \
-      || { echo "inuse: docker inspect failed" >&2; exit 1; }
+    fmt='{{range .Mounts}}{{println .Source}}{{end}}'
+    if ! mounts=$(docker inspect --format "$fmt" $ids 2>/dev/null); then
+      # A concurrent `compose down` can remove a listed container, so retry one by one and ignore only vanished ones.
+      mounts=""
+      for id in $ids; do
+        if out=$(docker inspect --format "$fmt" "$id" 2>&1); then mounts=$mounts$'\n'$out; continue; fi
+        case $out in *[Nn]"o such object"*|*[Nn]"o such container"*) ;; *) echo "inuse: docker inspect failed: $out" >&2; exit 1 ;; esac
+      done
+    fi
     printf '%s\n' "$mounts" | spellings | under_roots || { echo "inuse: mount mapping failed" >&2; exit 1; }
   fi
 fi

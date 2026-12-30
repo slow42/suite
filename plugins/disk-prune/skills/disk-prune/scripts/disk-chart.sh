@@ -34,6 +34,7 @@ plan)
       END{for (p in s) if (s[p]>=0.05) printf "stack %s volumes\t%.2f\n", p, s[p]}' "$d/stack_volumes.tsv" | sort
     awk -F'\t' '$1!="KEEP"{s[$1]+=$10} END{for (t in s) if (s[t]>=51) printf "worktrees tier %s\t%.2f\n", t, s[t]/1024}' "$d/worktrees.tsv" | sort
     [ -s "$d/deps.tsv" ] && awk -F'\t' '{s+=$3} END{if (s>=51) printf "deps in idle worktrees\t%.2f\n", s/1024}' "$d/deps.tsv"
+    [ -s "$d/trash.tsv" ] && awk -F'\t' '{s+=$2} END{if (s>=51) printf "leftover trash\t%.2f\n", s/1024}' "$d/trash.tsv"
   } | bars GB
   echo "(stack volumes are freed only by --with-volumes and are not yet in the docker volumes row;"
   echo " deps overlap tier rows, and APFS-cloned deps share blocks, so their real gain can be lower)" ;;
