@@ -1,0 +1,7 @@
+{
+  "name": "explain",
+  "description": "Explain a code area, feature or PR stack as one interactive page: clickable unit map, plain-language popups, per-unit edge cases and color-coded worked examples.",
+  "author": {
+    "name": "slow42"
+  }
+}

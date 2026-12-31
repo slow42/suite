@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en" data-look="bulletin">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Webhook delivery — explained</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Inter+Tight:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Libre+Caslon+Text&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Looks: every color and font comes from these variables. */
+:root{--grey:#7b8590;--blue:#2f6fde;--orange:#c26a12;--violet:#8a4fd8;--green:#1f8a4c;--red:#c8372d;--teal:#0b7f86;
+ --bf:Inter,system-ui,sans-serif;--mf:"JetBrains Mono",ui-monospace,monospace}
+[data-look=bulletin]{--bg:#fff;--card:#fff;--sunk:#f4f6f6;--ink:#14161a;--sub:#33373d;--mut:#666c74;--rule:#e3e5e8;--ac:#0b5d63;--acs:#e4efef;--hf:"Libre Caslon Text",Georgia,serif;--hw:400;--rad:2px}
+[data-look=studio]{--bg:#f7f7f8;--card:#fff;--sunk:#f4f4f6;--ink:#0d0f14;--sub:#30343c;--mut:#6b7080;--rule:#e6e6eb;--ac:#3d4fd8;--acs:#eef0fd;--hf:"Inter Tight",Inter,sans-serif;--hw:700;--rad:14px}
+[data-look=night]{--bg:#0f1113;--card:#16191c;--sunk:#1c2024;--ink:#eef1f3;--sub:#c9cfd4;--mut:#8a939b;--rule:#2a2f35;--ac:#5fd4b4;--acs:#16312b;--hf:"Space Grotesk",sans-serif;--hw:600;--rad:12px;color-scheme:dark;
+ --grey:#8f9aa4;--blue:#6ea0ff;--orange:#f0a24a;--violet:#b48cff;--green:#52c98a;--red:#ff7a6e;--teal:#4fd1d9}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 var(--bf);-webkit-font-smoothing:antialiased}
+[data-look=studio] body{background:radial-gradient(1200px 420px at 50% -120px,#e9ebfb,transparent 70%),var(--bg)}
+[data-look=night] body{background:radial-gradient(900px 500px at 85% -10%,rgb(95 212 180/.1),transparent 60%),var(--bg)}
+.wrap{width:min(1120px,calc(100% - 40px));margin:0 auto}
+h1,h2,h3{font-family:var(--hf);font-weight:var(--hw);letter-spacing:-.015em;line-height:1.2}
+.top{padding:56px 0 24px}
+[data-look=bulletin] .top{border-bottom:3px double var(--ink);margin-bottom:12px}
+.kicker{font:600 12px/1 var(--bf);letter-spacing:.14em;text-transform:uppercase;color:var(--ac);margin:0 0 14px}
+h1{font-size:clamp(32px,4.4vw,50px);margin:0 0 18px;max-width:22ch}
+.lead{font:var(--hw) 23px/1.45 var(--hf);margin:0 0 14px;max-width:62ch}
+.lead strong{color:var(--ac);font-weight:inherit}
+.points{margin:0;padding-left:20px;color:var(--sub);max-width:70ch}
+.sec{padding:30px 0 34px;border-top:1px solid var(--rule)}
+[data-look=studio] .sec,[data-look=night] .sec{background:var(--card);border:1px solid var(--rule);border-radius:var(--rad);padding:26px 30px;margin:18px 0}
+.sec h2{font-size:25px;margin:0 0 12px}
+.sec h3{font-size:18px;margin:22px 0 8px}
+.sec p,.sec li{color:var(--sub);max-width:75ch}
+a{color:var(--ac)}
+code{font:.86em var(--mf);background:var(--sunk);padding:1px 5px;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:14.5px;margin:10px 0;display:block;overflow-x:auto}
+th{font:600 11.5px/1.4 var(--bf);letter-spacing:.08em;text-transform:uppercase;color:var(--mut);text-align:left}
+th,td{padding:9px 12px 9px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+.callout{padding:12px 16px;margin:14px 0;border-left:3px solid var(--ac);background:var(--acs);border-radius:0 var(--rad) var(--rad) 0}
+.callout.warn{border-color:var(--orange);background:color-mix(in srgb,var(--orange) 10%,transparent)}
+.hint{color:var(--mut);margin:-4px 0 14px;font-size:14px}
+.err{background:#c8372d;color:#fff;padding:8px 12px;font:600 14px var(--mf);margin:4px 0}
+
+/* Unit map: one column per codebase group, cards placed by row/col inside it, arrows drawn over it. */
+.map-scroll{overflow-x:auto;padding:6px 2px 10px}
+#map{position:relative;display:flex;gap:64px;align-items:stretch;min-width:max-content}
+.grp{border:1px solid var(--rule);border-radius:calc(var(--rad) + 6px);padding:12px;background:color-mix(in srgb,var(--sunk) 60%,transparent)}
+.grp.ext{border-style:dashed;background:transparent}
+.grp-h{font:600 11.5px/1.3 var(--bf);letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:0 2px 10px}
+.grp-b{display:grid;gap:44px 48px;grid-auto-columns:210px;align-content:start}
+.unit{position:relative;z-index:1;display:flex;flex-direction:column;gap:4px;text-align:left;width:210px;padding:12px 14px;border:1px solid var(--rule);border-radius:var(--rad);background:var(--card);color:var(--ink);font:inherit;cursor:pointer;transition:border-color .15s,transform .15s}
+.unit:hover,.unit:focus-visible{border-color:var(--ac);transform:translateY(-1px);outline:none}
+.u-name{font:600 15px/1.3 var(--bf)}
+.u-sum{font-size:13px;line-height:1.45;color:var(--mut)}
+#edges{position:absolute;inset:0;pointer-events:none;overflow:visible}
+#edges path{fill:none;stroke:var(--mut);stroke-width:1.4}
+#edges text{font:500 11.5px var(--bf);fill:var(--sub);paint-order:stroke;stroke:var(--bg);stroke-width:5px;stroke-linejoin:round}
+
+/* Popup */
+#pop{border:0;padding:0;width:min(560px,calc(100vw - 32px));max-height:calc(100dvh - 48px);border-radius:14px;background:var(--card);color:var(--ink);box-shadow:0 24px 64px rgb(0 0 0/.25)}
+#pop.wide{width:min(1040px,calc(100vw - 32px))}
+#pop::backdrop{background:rgb(12 18 24/.4);backdrop-filter:blur(3px)}
+#pop .in{padding:26px 28px 22px;overflow:auto;max-height:inherit}
+#pop .where{display:inline-block;font:600 12px/1 var(--bf);color:var(--ac);background:var(--acs);padding:6px 10px;border-radius:999px}
+#pop h3{font-size:24px;margin:14px 0 10px;outline:none}
+#pop p{margin:0;font-size:15.5px}
+#pop .ft{display:flex;align-items:center;gap:12px;margin-top:20px;padding-top:14px;border-top:1px solid var(--rule)}
+#pop .ft a{font-weight:600;text-decoration:none}
+#pop button{margin-left:auto;font:500 14px var(--bf);color:var(--mut);background:none;border:1px solid var(--rule);border-radius:8px;padding:7px 12px;cursor:pointer}
+
+/* Worked examples: annotated (what each line records) or colored (where each line's effect lands). */
+.tx{margin:12px 0}
+.tx-file{font:600 12px/1.4 var(--mf);color:var(--mut);margin:14px 0 6px}
+.tx-row{--c:var(--grey);display:grid;grid-template-columns:22px minmax(0,1.35fr) minmax(0,1fr);gap:14px;padding:9px 12px;margin:3px 0;border-left:3px solid transparent;border-radius:6px;background:color-mix(in srgb,var(--grey) 6%,transparent)}
+.tx-row[data-c]{border-color:var(--c);background:color-mix(in srgb,var(--c) 11%,transparent)}
+.tx-n{font:500 12px/1.6 var(--mf);color:var(--mut);text-align:right}
+.tx-code{font:12.5px/1.6 var(--mf);white-space:pre-wrap;overflow-wrap:anywhere;background:none;padding:0;opacity:.85}
+.tx-code mark{background:none;color:inherit;font-weight:700;box-shadow:inset 0 -2px color-mix(in srgb,currentColor 25%,transparent)}
+.tx-side{display:flex;flex-direction:column;gap:4px;font-size:14px;line-height:1.5}
+.tx-rec{font:600 11.5px/1.4 var(--mf);color:var(--mut)}
+.tx-pill{align-self:flex-start;font:700 11.5px/1 var(--bf);padding:5px 8px;border-radius:999px;color:#fff;background:var(--c)}
+[data-look=night] .tx-pill{color:#111}
+.tx-legend{display:flex;flex-wrap:wrap;gap:8px 16px;font:600 13px var(--bf);margin-bottom:6px}
+.tx-legend span{display:inline-flex;align-items:center;gap:7px}
+.tx-legend span:before{content:"";width:12px;height:12px;border-radius:3px;background:var(--c)}
+.tx-totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:16px}
+.tx-totals div{display:flex;flex-direction:column;gap:4px;padding:12px 14px;font-size:14px;line-height:1.45;border:1px solid color-mix(in srgb,var(--c) 45%,transparent);border-top:4px solid var(--c);border-radius:8px}
+.tx-totals b{color:var(--c);font-size:15px}
+@media (max-width:760px){.tx-row{grid-template-columns:18px minmax(0,1fr)}.tx-side{grid-column:2}[data-look] .sec{padding:22px 18px}}
+
+#looks{position:fixed;right:16px;bottom:16px;z-index:5;display:flex;gap:4px;padding:5px;border-radius:999px;background:var(--card);border:1px solid var(--rule);box-shadow:0 8px 28px -10px rgb(0 0 0/.35)}
+#looks button{font:500 13px var(--bf);min-height:34px;padding:0 13px;border:0;border-radius:999px;background:none;color:var(--ink);cursor:pointer}
+#looks button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+@media print{#looks{display:none}}
+</style>
+</head>
+<body>
+<header class="wrap top">
+  <p class="kicker">Explained</p>
+  <h1>How webhook delivery retries a failed POST</h1>
+  <p class="lead">An event becomes a job; the sender POSTs it and <strong>retries with backoff until the endpoint returns 2xx or six attempts fail</strong>.</p>
+  <ul class="points">
+    <li>Only a 2xx response ends delivery; a 4xx other than 429 ends it as failed at once.</li>
+    <li>Example values on this page are illustrative.</li>
+  </ul>
+</header>
+<main class="wrap">
+  <section class="sec" id="units">
+    <h2>Units</h2>
+    <p class="hint">Tap a unit to read about it.</p>
+    <div class="map-scroll"><div id="map"></div></div>
+  </section>
+
+  <section class="sec" id="u-enqueue">
+    <h2>Enqueue</h2>
+    <p>One job per subscribed endpoint, so one slow customer never delays another.</p>
+    <div data-example="attempts" data-mode="annotated"></div>
+  </section>
+
+  <section class="sec" id="u-sender">
+    <h2>Sender</h2>
+    <p>Each attempt's outcome, colored by what it decides.</p>
+    <div data-example="attempts" data-mode="colored"></div>
+    <table><thead><tr><th>Edge case</th><th>What happens</th></tr></thead>
+      <tbody><tr><td>429 with <code>Retry-After</code></td><td>Waits the header's value instead of the backoff.</td></tr></tbody></table>
+    <div class="callout warn">A timeout counts as an attempt even if the endpoint later processed it, so endpoints must be idempotent.</div>
+  </section>
+</main>
+
+<nav id="looks" aria-label="Look"><button data-l="bulletin">Bulletin</button><button data-l="studio">Studio</button><button data-l="night">Night</button></nav>
+<dialog id="pop" aria-labelledby="pop-t"><div class="in"></div></dialog>
+
+<script type="application/json" id="data">
+{
+  "groups": [
+    {"id": "app", "label": "app · Python"},
+    {"id": "cust", "label": "customer's server", "external": true}
+  ],
+  "units": [
+    {"id": "enqueue", "group": "app", "name": "Enqueue", "summary": "Turns an event into one job per endpoint.", "section": "u-enqueue",
+     "body": "When something happens in the app, this step looks up every endpoint subscribed to that event type and stores one delivery job for each, so a slow or broken endpoint only delays its own job.", "example": "attempts"},
+    {"id": "sender", "group": "app", "name": "Sender", "summary": "POSTs the job and decides whether to retry.", "section": "u-sender",
+     "body": "A worker picks up a due job, POSTs the payload and reads the status code. A <b>2xx</b> ends delivery; a 5xx, 429 or timeout schedules the next attempt with doubling backoff; anything else, or a sixth failure, marks the job failed."},
+    {"id": "endpoint", "group": "cust", "name": "Customer endpoint", "summary": "Receives the POST; we do not own it.",
+     "body": "The customer's HTTPS URL. Its status code is the only signal the sender gets, so a slow 200 and a fast 200 look the same."}
+  ],
+  "edges": [
+    {"from": "enqueue", "to": "sender", "label": "due job"},
+    {"from": "sender", "to": "endpoint", "label": "POST"}
+  ],
+  "examples": {
+    "attempts": {
+      "files": {"log": "sender.log"},
+      "highlight": ["attempt", "status"],
+      "groups": {"retry": {"label": "Retry", "color": "orange"}, "done": {"label": "Delivered", "color": "green"}},
+      "lines": [
+        {"file": "log", "code": "{\"job\": 41, \"attempt\": 1, \"status\": 503}", "record": "attempt 1 failed", "note": "5xx → retry in 30s", "group": "retry", "outcome": "Backoff 30s."},
+        {"file": "log", "code": "{\"job\": 41, \"attempt\": 2, \"status\": 429}", "record": "attempt 2 failed", "note": "429 → wait <code>Retry-After</code>", "group": "retry", "outcome": "Waits 120s from the header."},
+        {"file": "log", "code": "{\"job\": 41, \"attempt\": 3, \"status\": 200}", "record": "delivered", "note": "2xx ends delivery", "group": "done", "outcome": "Job closed."}
+      ],
+      "totals": [{"group": "done", "title": "3 attempts", "lines": ["2 retries, 150s of waiting."]}]
+    }
+  }
+}
+</script>
+<script>
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const map = $("#map"), pop = $("#pop");
+const fail = msg => { console.error(msg); document.body.insertAdjacentHTML("afterbegin", `<p class="err">${esc(msg)}</p>`); };
+
+function highlight(code, keys) {
+  const s = esc(code);
+  if (!keys?.length) return s;
+  const names = keys.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return s.replace(new RegExp(`&quot;(?:${names})&quot;\\s*:\\s*(?:&quot;.*?&quot;|true|false|null|-?\\d[\\d.]*)`, "g"), m => `<mark>${m}</mark>`);
+}
+
+function example(id, mode) {
+  const ex = D.examples[id];
+  if (!ex) return fail(`unknown example "${id}"`), "";
+  const G = ex.groups || {}, files = ex.files || {};
+  const color = name => `--c:var(--${(G[name] || {}).color || "grey"})`;
+  let h = `<div class="tx">`, file;
+  if (mode === "colored") h += `<div class="tx-legend">${Object.entries(G).map(([n, g]) => `<span style="${color(n)}">${esc(g.label)}</span>`).join("")}</div>`;
+  ex.lines.forEach((l, i) => {
+    if (l.file && l.file !== file) h += `<div class="tx-file">${esc(files[file = l.file] || l.file)}</div>`;
+    const side = mode === "colored"
+      ? `<span class="tx-pill">${esc((G[l.group] || {}).label || l.group)}</span><span>${l.outcome || ""}</span>`
+      : `<span class="tx-rec">${esc(l.record)}</span><span>${l.note || ""}</span>`;
+    h += `<div class="tx-row"${mode === "colored" ? ` data-c style="${color(l.group)}"` : ""}><span class="tx-n">${i + 1}</span><code class="tx-code">${highlight(l.code, ex.highlight)}</code><div class="tx-side">${side}</div></div>`;
+  });
+  if (mode === "colored" && ex.totals) h += `<div class="tx-totals">${ex.totals.map(t => `<div style="${color(t.group)}"><b>${esc(t.title)}</b>${t.lines.map(x => `<span>${x}</span>`).join("")}</div>`).join("")}</div>`;
+  return h + "</div>";
+}
+
+function openUnit(u) {
+  const g = D.groups.find(g => g.id === u.group) || {};
+  pop.classList.toggle("wide", !!u.example);
+  $(".in", pop).innerHTML = `<span class="where">${esc(g.label)}</span><h3 id="pop-t" tabindex="-1">${esc(u.name)}</h3><p>${u.body}</p>`
+    + (u.example ? example(u.example, "annotated") : "")
+    + `<div class="ft">${u.section ? `<a href="#${u.section}">Edge cases and details ↓</a>` : ""}<button>Close</button></div>`;
+  pop.showModal();
+  $("h3", pop).focus();
+}
+pop.addEventListener("click", e => {
+  const a = e.target.closest("a");
+  if (a) { e.preventDefault(); pop.close(); document.getElementById(a.hash.slice(1))?.scrollIntoView({behavior: "smooth"}); }
+  else if (e.target === pop || e.target.closest("button")) pop.close();
+});
+
+for (const g of D.groups) {
+  const box = document.createElement("div");
+  box.className = "grp" + (g.external ? " ext" : "");
+  box.innerHTML = `<div class="grp-h">${esc(g.label)}</div><div class="grp-b"></div>`;
+  for (const u of D.units.filter(u => u.group === g.id)) {
+    const b = document.createElement("button");
+    b.className = "unit"; b.dataset.id = u.id;
+    if (u.row) b.style.gridRow = u.row;
+    if (u.col) b.style.gridColumn = u.col;
+    b.innerHTML = `<span class="u-name">${esc(u.name)}</span><span class="u-sum">${esc(u.summary)}</span>`;
+    b.onclick = () => openUnit(u);
+    box.lastChild.append(b);
+    if (u.section && !document.getElementById(u.section)) fail(`unit "${u.id}" links to missing section #${u.section}`);
+  }
+  map.append(box);
+}
+for (const u of D.units) if (!D.groups.some(g => g.id === u.group)) fail(`unit "${u.id}" has unknown group "${u.group}"`);
+map.insertAdjacentHTML("beforeend", `<svg id="edges"><defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--mut);stroke:none"/></marker></defs><g></g></svg>`);
+
+// Each arrow leaves the side of its source that faces the target and curves into the facing side of the target.
+function drawEdges() {
+  const m = map.getBoundingClientRect(), box = id => {
+    const el = map.querySelector(`.unit[data-id="${id}"]`);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {l: r.left - m.left, r: r.right - m.left, t: r.top - m.top, b: r.bottom - m.top, x: r.left - m.left + r.width / 2, y: r.top - m.top + r.height / 2};
+  };
+  $("#edges g").innerHTML = D.edges.map(e => {
+    const a = box(e.from), b = box(e.to);
+    if (!a || !b) return fail(`edge ${e.from} → ${e.to} names a missing unit`), "";
+    const across = Math.abs(b.x - a.x) > Math.abs(b.y - a.y);
+    let x1, y1, x2, y2, d;
+    if (across) {
+      [x1, x2] = b.x > a.x ? [a.r, b.l] : [a.l, b.r]; y1 = a.y; y2 = b.y;
+      const k = (x2 - x1) / 2; d = `M${x1} ${y1}C${x1 + k} ${y1} ${x2 - k} ${y2} ${x2} ${y2}`;
+    } else {
+      [y1, y2] = b.y > a.y ? [a.b, b.t] : [a.t, b.b]; x1 = a.x; x2 = b.x;
+      const k = (y2 - y1) / 2; d = `M${x1} ${y1}C${x1} ${y1 + k} ${x2} ${y2 - k} ${x2} ${y2}`;
+    }
+    const [lx, ly, anchor] = across ? [(x1 + x2) / 2, (y1 + y2) / 2 - 6, "middle"] : [(x1 + x2) / 2 + 8, (y1 + y2) / 2 + 4, "start"];
+    const label = e.label ? `<text x="${lx}" y="${ly}" text-anchor="${anchor}">${esc(e.label)}</text>` : "";
+    return `<path d="${d}" marker-end="url(#arr)"/>${label}`;
+  }).join("");
+}
+
+function setLook(look) {
+  document.documentElement.dataset.look = look;
+  try { localStorage.setItem("explain-look", look); } catch {}
+  for (const b of $("#looks").children) b.setAttribute("aria-pressed", b.dataset.l === look);
+  requestAnimationFrame(drawEdges);
+}
+for (const b of $("#looks").children) b.onclick = () => setLook(b.dataset.l);
+let saved; try { saved = localStorage.getItem("explain-look"); } catch {}
+setLook(["bulletin", "studio", "night"].includes(saved) ? saved : "bulletin");
+
+document.querySelectorAll("[data-example]").forEach(el => el.innerHTML = example(el.dataset.example, el.dataset.mode || "annotated"));
+new ResizeObserver(drawEdges).observe(map);
+document.fonts?.ready.then(drawEdges);
+</script>
+</body>
+</html>

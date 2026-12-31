@@ -106,6 +106,11 @@
       "name": "machine-hygiene",
       "source": "./plugins/machine-hygiene",
       "description": "Keep a dev machine lean: the disk-prune skill reclaims disk from Docker and stale .claude worktrees, and a Claude Code hook copy-on-write clones node_modules/.venv into new worktrees instead of multi-GB fresh installs."
+    },
+    {
+      "name": "explain",
+      "source": "./plugins/explain",
+      "description": "Explain a code area, feature or PR stack as one interactive page: clickable unit map, plain-language popups, per-unit edge cases and color-coded worked examples."
     }
   ]
 }
